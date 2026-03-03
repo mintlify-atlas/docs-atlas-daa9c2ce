@@ -1,0 +1,796 @@
+---
+title: Best Practices
+description: Security patterns, optimization techniques, and code quality standards from Turbin3 Q1 2026 projects
+icon: shield-check
+---
+
+This guide documents security patterns, state management techniques, and best practices observed across the portfolio projects.
+
+## Security Patterns
+
+### Account Validation
+
+Always validate accounts before using them in your program logic.
+
+#### Owner Validation
+
+Verify that accounts are owned by the expected program:
+
+```rust
+if maker_ata_state.owner() != maker.address() {
+    return Err(ProgramError::IllegalOwner);
+}
+```
+
+<Note>From Escrow-Pinocchio/src/instructions/make.rs:21-23</Note>
+
+#### Mint Validation
+
+Ensure token accounts belong to the correct mint:
+
+```rust
+if maker_ata_state.mint() != mint_a.address() {
+    return Err(ProgramError::InvalidAccountData);
+}
+```
+
+<Note>From Escrow-Pinocchio/src/instructions/make.rs:24-26</Note>
+
+#### Signer Validation
+
+Verify required signers:
+
+```rust
+assert!(maker.is_signer());
+```
+
+<Note>From pinocchio-fundraiser/src/instructions/initialize.rs:24</Note>
+
+<Warning>
+  Always validate **all** account constraints before performing any state changes. An attacker could pass malicious accounts if you don't validate!
+</Warning>
+
+### PDA Derivation and Verification
+
+Program Derived Addresses (PDAs) must be carefully derived and validated.
+
+#### Deriving PDAs
+
+<CodeGroup>
+
+```rust Pinocchio
+use pinocchio_pubkey::derive_address;
+
+let bump = data[0];
+let seed = [b"escrow".as_ref(), maker.address().as_ref(), &[bump]];
+
+let escrow_account_pda = derive_address(&seed, None, &crate::ID.to_bytes());
+assert_eq!(escrow_account_pda, *escrow_account.address().as_array());
+```
+
+```rust Anchor
+use anchor_lang::prelude::*;
+
+#[account(
+    init,
+    payer = payer,
+    space = 8 + 32,
+    seeds = [b"agent"],
+    bump
+)]
+pub agent: Account<'info, Agent>,
+```
+
+</CodeGroup>
+
+<Note>
+  - Pinocchio example: Escrow-Pinocchio/src/instructions/make.rs:30-34
+  - Anchor example: tuktuk_gpt_oracle/src/instructions/solanagpt.rs:10-16
+</Note>
+
+#### Creating PDA Signers
+
+When the program needs to sign CPIs as a PDA:
+
+```rust
+let bump = [bump];
+let seed = [
+    Seed::from(b"escrow"),
+    Seed::from(maker.address().as_array()),
+    Seed::from(&bump),
+];
+let seeds = Signer::from(&seed);
+
+CreateAccount {
+    from: maker,
+    to: escrow_account,
+    lamports: rent_lamports,
+    space: Escrow::LEN as u64,
+    owner: &crate::ID,
+}
+.invoke_signed(&[seeds])?;
+```
+
+<Note>From Escrow-Pinocchio/src/instructions/make.rs:39-56</Note>
+
+<Tip>
+  **Bump Seed Best Practice**: Always pass the canonical bump (the first bump that produces a valid PDA) to avoid unnecessary computation.
+</Tip>
+
+### Cross-Program Invocations (CPIs)
+
+When calling other programs, use proper CPI patterns.
+
+#### Pinocchio CPI Pattern
+
+```rust
+pinocchio_token::instructions::Transfer {
+    from: maker_ata,
+    to: escrow_ata,
+    authority: maker,
+    amount: amount_to_give,
+}
+.invoke()?;
+```
+
+<Note>From Escrow-Pinocchio/src/instructions/make.rs:83-89</Note>
+
+#### Anchor CPI Pattern
+
+```rust
+let cpi_program = self.oracle_program.to_account_info();
+let cpi_accounts = solana_gpt_oracle::cpi::accounts::InteractWithLlm {
+    payer: self.payer.to_account_info(),
+    interaction: self.interaction.to_account_info(),
+    context_account: self.context_account.to_account_info(),
+    system_program: self.system_program.to_account_info(),
+};
+let cpi_ctx = CpiContext::new(cpi_program, cpi_accounts);
+
+solana_gpt_oracle::cpi::interact_with_llm(
+    cpi_ctx,
+    text,
+    ID,
+    discriminator,
+    None
+)?;
+```
+
+<Note>From tuktuk_gpt_oracle/src/instructions/solanagpt.rs:72-84</Note>
+
+#### CPI with Signer Seeds
+
+When a PDA needs to sign a CPI:
+
+```rust
+let bump = [bump];
+let seed = [
+    Seed::from(b"fundraiser"),
+    Seed::from(maker.address().as_array()),
+    Seed::from(&bump),
+];
+let seeds = Signer::from(&seed);
+
+unsafe {
+    CreateAccount {
+        from: maker,
+        to: fundraiser,
+        lamports: rent_amount,
+        space: Fundraiser::LEN as u64,
+        owner: &crate::ID,
+    }
+    .invoke_signed(&[seeds])?;
+}
+```
+
+<Note>From pinocchio-fundraiser/src/instructions/initialize.rs:41-58</Note>
+
+### Account Ownership Checks
+
+Prevent account injection attacks by verifying ownership:
+
+```rust
+unsafe {
+    if escrow_account.owner() != &crate::ID {
+        CreateAccount { /* ... */ }.invoke_signed(&[seeds])?;
+        // Initialize account data
+    } else {
+        return Err(ProgramError::IllegalOwner);
+    }
+}
+```
+
+<Note>From Escrow-Pinocchio/src/instructions/make.rs:47-71</Note>
+
+<Warning>
+  Check account ownership before creating or initializing accounts. An attacker could pass an already-initialized account to exploit your program!
+</Warning>
+
+## State Management
+
+### Account State Structures
+
+Define clear, well-documented state structures.
+
+#### Pinocchio State
+
+```rust
+#[repr(C)]
+pub struct Fundraiser {
+    pub maker: [u8; 32],
+    pub mint_to_raise: [u8; 32],
+    pub amount_to_raise: [u8; 8],
+    pub current_amount: [u8; 8],
+    pub time_started: [u8; 8],
+    pub duration: u8,
+    pub bump: u8,
+}
+
+impl Fundraiser {
+    pub const LEN: usize = 32 + 32 + 8 + 8 + 8 + 1 + 1;
+}
+```
+
+<Tip>
+  Use `#[repr(C)]` for predictable memory layout when working with account data directly.
+</Tip>
+
+#### Anchor State
+
+```rust
+#[account]
+pub struct Agent {
+    pub context: Pubkey,
+}
+```
+
+Anchor automatically handles:
+- 8-byte discriminator
+- Serialization/deserialization
+- Account validation
+
+<Note>From tuktuk_gpt_oracle/src/state.rs</Note>
+
+### State Initialization
+
+Properly initialize account data:
+
+```rust
+unsafe {
+    CreateAccount {
+        from: maker,
+        to: fundraiser,
+        lamports: Rent::get()?.try_minimum_balance(Fundraiser::LEN)?,
+        space: Fundraiser::LEN as u64,
+        owner: &crate::ID,
+    }
+    .invoke_signed(&[seeds])?;
+
+    {
+        let fundraiser_state = Fundraiser::from_account_info(fundraiser)?;
+        
+        fundraiser_state.maker = *maker.address().as_array();
+        fundraiser_state.mint_to_raise = *mint.address().as_array();
+        fundraiser_state.amount_to_raise = amount_to_raise_bytes;
+        fundraiser_state.current_amount = [0; 8];
+        fundraiser_state.time_started = Clock::get()?.unix_timestamp.to_le_bytes();
+        fundraiser_state.duration = duration;
+        fundraiser_state.bump = bump;
+    }
+}
+```
+
+<Note>From pinocchio-fundraiser/src/instructions/initialize.rs:49-70</Note>
+
+<Tip>
+  Always initialize **all** fields in your account data. Uninitialized data can lead to unexpected behavior.
+</Tip>
+
+### Minimum Balance Requirements
+
+Ensure accounts are rent-exempt:
+
+```rust
+use pinocchio::sysvars::{Sysvar, rent::Rent};
+
+let rent_lamports = Rent::get()?.try_minimum_balance(Fundraiser::LEN)?;
+```
+
+<Note>From pinocchio-fundraiser/src/instructions/initialize.rs:54</Note>
+
+<Warning>
+  Accounts with insufficient rent will be garbage collected by the runtime. Always make accounts rent-exempt!
+</Warning>
+
+## Error Handling
+
+### Using Program Errors
+
+<CodeGroup>
+
+```rust Standard Errors
+if account.owner != expected_owner {
+    return Err(ProgramError::IllegalOwner);
+}
+
+if data.len() < expected_len {
+    return Err(ProgramError::InvalidAccountData);
+}
+
+if !signer.is_signer {
+    return Err(ProgramError::MissingRequiredSignature);
+}
+```
+
+```rust Anchor Errors
+#[error_code]
+pub enum ErrorCode {
+    #[msg("Insufficient funds for operation")]
+    InsufficientFunds,
+    
+    #[msg("Invalid amount provided")]
+    InvalidAmount,
+}
+
+if amount > max_amount {
+    return err!(ErrorCode::InvalidAmount);
+}
+```
+
+</CodeGroup>
+
+### Early Validation
+
+Validate inputs before performing any operations:
+
+```rust
+// Get amount from instruction data
+let amount_to_raise = u64::from_le_bytes(ix_data.amount_to_raise);
+
+// Validate before proceeding
+let minimum_allowed = MIN_AMOUNT_TO_RAISE.pow(mint_state.decimals() as u32);
+assert!(amount_to_raise > minimum_allowed);
+```
+
+<Note>From pinocchio-fundraiser/src/instructions/initialize.rs:31-33</Note>
+
+<Tip>
+  **Fail Fast**: Validate all inputs at the beginning of your instruction. Don't start modifying state until you know all inputs are valid.
+</Tip>
+
+## Data Serialization
+
+### Instruction Data Patterns
+
+<CodeGroup>
+
+```rust Manual Parsing
+// Discriminator + data
+let (discriminator, data) = instruction_data
+    .split_first()
+    .ok_or(ProgramError::InvalidInstructionData)?;
+
+// Parse u64 from bytes
+let amount = unsafe { *(data.as_ptr().add(1) as *const u64) };
+```
+
+```rust Wincode Deserialization
+use wincode::SchemaRead;
+
+#[derive(SchemaRead)]
+struct InitializeData {
+    pub bump: u8,
+    pub amount_to_raise: [u8; 8],
+    pub duration: u8,
+}
+
+let ix_data = wincode::deserialize::<InitializeData>(data)
+    .map_err(|_| ProgramError::InvalidInstructionData)?;
+```
+
+```rust Anchor Automatic
+#[derive(AnchorSerialize, AnchorDeserialize)]
+pub struct InitializeArgs {
+    pub amount_to_raise: u64,
+    pub duration: u8,
+}
+
+pub fn initialize(ctx: Context<Initialize>, args: InitializeArgs) -> Result<()> {
+    // Anchor handles deserialization
+}
+```
+
+</CodeGroup>
+
+<Note>
+  - Manual: Escrow-Pinocchio/src/instructions/make.rs:36-37
+  - Wincode: pinocchio-fundraiser/src/instructions/initialize.rs:13-18, 26-27
+</Note>
+
+### Byte Order Consistency
+
+Always use consistent byte ordering (little-endian on Solana):
+
+```rust
+// Writing
+let amount_bytes = amount.to_le_bytes();
+
+// Reading  
+let amount = u64::from_le_bytes(amount_bytes);
+```
+
+<Warning>
+  Mixing big-endian and little-endian will cause data corruption. Always use little-endian (`to_le_bytes`, `from_le_bytes`) on Solana.
+</Warning>
+
+## Program Architecture
+
+### Instruction Dispatch Pattern
+
+<CodeGroup>
+
+```rust Enum-Based Dispatch
+use pinocchio::ProgramResult;
+
+pub enum EscrowInstructions {
+    Make,
+    Take,
+    Cancel,
+}
+
+pub fn process_instruction(
+    program_id: &Address,
+    accounts: &[AccountView],
+    instruction_data: &[u8],
+) -> ProgramResult {
+    assert_eq!(program_id, &ID);
+
+    let (discriminator, data) = instruction_data
+        .split_first()
+        .ok_or(ProgramError::InvalidInstructionData)?;
+
+    match EscrowInstructions::try_from(discriminator)? {
+        EscrowInstructions::Make => process_make_instruction(accounts, data)?,
+        EscrowInstructions::Take => process_take_instruction(accounts, data)?,
+        EscrowInstructions::Cancel => process_cancel_instruction(accounts, data)?,
+    }
+    Ok(())
+}
+```
+
+```rust Anchor Dispatch
+use anchor_lang::prelude::*;
+
+declare_id!("...");
+
+#[program]
+pub mod my_program {
+    use super::*;
+    
+    pub fn initialize(ctx: Context<Initialize>, args: InitArgs) -> Result<()> {
+        ctx.accounts.initialize(args)
+    }
+    
+    pub fn process(ctx: Context<Process>, args: ProcessArgs) -> Result<()> {
+        ctx.accounts.process(args)
+    }
+}
+```
+
+</CodeGroup>
+
+<Note>
+  - Pinocchio: Escrow-Pinocchio/src/lib.rs:16-36
+  - Anchor: tuktuk_gpt_oracle/src/lib.rs:9-29
+</Note>
+
+### Module Organization
+
+```
+src/
+├── lib.rs              # Program entry point
+├── instructions/
+│   ├── mod.rs          # Instruction enum and exports
+│   ├── initialize.rs   # Initialize instruction
+│   ├── process.rs      # Process instruction
+│   └── close.rs        # Close instruction
+├── state/
+│   ├── mod.rs          # State exports
+│   └── account.rs      # Account structures
+└── constants.rs        # Program constants
+```
+
+<Tip>
+  Organize instructions into separate files for maintainability. Each instruction should handle one specific operation.
+</Tip>
+
+## Performance Optimization
+
+### Compute Unit Optimization
+
+<Accordion title="Minimize Account Iteration">
+  Use pattern matching instead of looping:
+  
+  ```rust
+  // Good: Direct pattern matching
+  let [maker, mint, fundraiser, _remaining @ ..] = accounts else {
+      return Err(ProgramError::NotEnoughAccountKeys);
+  };
+  
+  // Avoid: Manual iteration
+  let maker = accounts.get(0).ok_or(ProgramError::NotEnoughAccountKeys)?;
+  let mint = accounts.get(1).ok_or(ProgramError::NotEnoughAccountKeys)?;
+  ```
+  
+  From pinocchio-fundraiser/src/instructions/initialize.rs:21-23
+</Accordion>
+
+<Accordion title="Use no_std for Smaller Programs">
+  Eliminate the standard library for minimal binary size:
+  
+  ```rust
+  #![no_std]
+  use pinocchio::{no_allocator, nostd_panic_handler};
+  
+  no_allocator!();
+  nostd_panic_handler!();
+  ```
+  
+  From pinocchio-fundraiser/src/lib.rs:2, 15-16
+</Accordion>
+
+<Accordion title="Avoid Unnecessary Cloning">
+  Use references instead of cloning data:
+  
+  ```rust
+  // Good: Use reference
+  fn process_account(account: &AccountView) { /* ... */ }
+  
+  // Avoid: Unnecessary clone
+  fn process_account(account: AccountView) { /* ... */ }
+  ```
+</Accordion>
+
+<Accordion title="Batch Operations">
+  Combine multiple operations when possible:
+  
+  ```rust
+  // Good: Single concatenation
+  let data = [
+      vec![discriminator],
+      vec![bump],
+      amount.to_le_bytes().to_vec(),
+  ].concat();
+  
+  // Avoid: Multiple allocations
+  let mut data = vec![discriminator];
+  data.push(bump);
+  data.extend_from_slice(&amount.to_le_bytes());
+  ```
+</Accordion>
+
+### Memory Management
+
+<Warning>
+  Solana programs have limited stack (4KB) and heap (32KB) space. Avoid large allocations!
+</Warning>
+
+<Tip>
+  **Account Constraints**: Anchor's `#[account(...)]` macro performs validation automatically, saving compute units compared to manual validation.
+</Tip>
+
+## Testing Best Practices
+
+### Comprehensive Test Coverage
+
+<CodeGroup>
+
+```rust Happy Path Tests
+#[test]
+fn test_initialize() {
+    let (mut svm, maker) = setup();
+    let result = run_initialize(&mut svm, &maker, 100_000, 30);
+    assert!(result.is_ok());
+}
+
+#[test]
+fn test_contribute() {
+    let (mut svm, maker) = setup();
+    let contributor = Keypair::new();
+    let result = run_contribute(&mut svm, &maker, &contributor);
+    assert!(result.is_ok());
+}
+```
+
+```rust Error Condition Tests
+#[test]
+#[should_panic(expected = "InsufficientFunds")]
+fn test_contribute_insufficient_funds() {
+    let (mut svm, maker) = setup();
+    // Setup with insufficient balance
+    run_contribute_with_amount(&mut svm, &maker, 0);
+}
+
+#[test]
+#[should_panic(expected = "InvalidAmount")]
+fn test_invalid_amount() {
+    let (mut svm, maker) = setup();
+    run_initialize(&mut svm, &maker, 0, 30);
+}
+```
+
+```rust Integration Tests
+#[test]
+fn test_full_fundraiser_workflow() {
+    let (mut svm, maker) = setup();
+    
+    // Initialize
+    run_initialize(&mut svm, &maker, 100_000, 30);
+    
+    // Multiple contributions
+    for i in 0..10 {
+        let contributor = Keypair::new();
+        run_contribute(&mut svm, &maker, &contributor, 10_000);
+    }
+    
+    // Check and claim
+    let result = run_check(&mut svm, &maker);
+    assert!(result.is_ok());
+}
+```
+
+</CodeGroup>
+
+### Test Organization
+
+```rust
+// tests/common/mod.rs
+mod setup;
+mod helpers;
+
+pub use setup::*;
+pub use helpers::*;
+
+// tests/integration_test.rs
+mod common;
+
+use common::*;
+
+#[test]
+fn test_case() {
+    let (svm, payer) = setup();
+    // Test implementation
+}
+```
+
+<Note>From pinocchio-fundraiser/tests/common/mod.rs</Note>
+
+## Documentation
+
+### Code Comments
+
+<CodeGroup>
+
+```rust Account Documentation
+#[derive(Accounts)]
+pub struct Initialize<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    
+    /// The agent account that stores the AI context
+    #[account(
+        init,
+        payer = payer,
+        space = 8 + 32,
+        seeds = [b"agent"],
+        bump
+    )]
+    pub agent: Account<'info, Agent>,
+    
+    /// CHECK: Checked in oracle program
+    #[account(mut)]
+    pub llm_context: AccountInfo<'info>,
+}
+```
+
+```rust Function Documentation
+/// Initializes a new fundraiser campaign.
+///
+/// # Arguments
+/// * `accounts` - The accounts required for initialization
+/// * `data` - Serialized InitializeData containing bump, amount, and duration
+///
+/// # Errors
+/// * `NotEnoughAccountKeys` - If required accounts are missing
+/// * `InvalidInstructionData` - If data cannot be deserialized
+/// * `IllegalOwner` - If fundraiser account already exists
+pub fn process_initialize_instruction(
+    accounts: &[AccountView],
+    data: &[u8]
+) -> ProgramResult {
+    // Implementation
+}
+```
+
+</CodeGroup>
+
+### Safety Comments
+
+```rust
+/// SAFETY: We verify the PDA derivation matches the expected address
+/// before performing the unsafe account creation.
+unsafe {
+    if escrow_account.owner() != &crate::ID {
+        CreateAccount { /* ... */ }.invoke_signed(&[seeds])?;
+    }
+}
+```
+
+<Warning>
+  Always document why `unsafe` blocks are safe. Reviewers and auditors need to understand your safety reasoning.
+</Warning>
+
+## Security Checklist
+
+<Steps>
+  <Step title="Account Validation">
+    - [ ] Verify account ownership
+    - [ ] Check signer requirements
+    - [ ] Validate account data sizes
+    - [ ] Ensure accounts are rent-exempt
+  </Step>
+  
+  <Step title="PDA Security">
+    - [ ] Verify PDA derivation matches expected address
+    - [ ] Use canonical bump seeds
+    - [ ] Validate PDA ownership before initialization
+  </Step>
+  
+  <Step title="Arithmetic Safety">
+    - [ ] Check for overflow/underflow
+    - [ ] Validate amount ranges
+    - [ ] Handle edge cases (zero amounts, maximum values)
+  </Step>
+  
+  <Step title="State Management">
+    - [ ] Initialize all account fields
+    - [ ] Validate state transitions
+    - [ ] Prevent double initialization
+  </Step>
+  
+  <Step title="Error Handling">
+    - [ ] Return appropriate errors
+    - [ ] No silent failures
+    - [ ] Validate inputs early
+  </Step>
+</Steps>
+
+## Common Pitfalls
+
+<Warning>
+  **Unvalidated Account Addresses**: Always verify that PDAs match expected derivations. An attacker can pass any account!
+</Warning>
+
+<Warning>
+  **Missing Signer Checks**: Ensure critical operations require proper signatures. Use `is_signer()` checks.
+</Warning>
+
+<Warning>
+  **Integer Overflow**: Rust panics on overflow in debug mode but wraps in release. Use `checked_add()`, `checked_mul()`, etc.
+</Warning>
+
+<Warning>
+  **Insufficient Rent**: Accounts without rent-exemption get deleted. Always use `Rent::get()?.try_minimum_balance()`.
+</Warning>
+
+<Warning>
+  **Improper CPI Usage**: When calling other programs, ensure you pass the correct accounts and handle return values properly.
+</Warning>
+
+## Related Resources
+
+- [Testing Guide](/resources/testing) - Comprehensive testing strategies
+- [Deployment Guide](/resources/deployment) - Deploy your programs safely
+- [Solana Security Best Practices](https://docs.solana.com/developing/programming-model/security)
+- [Anchor Security](https://book.anchor-lang.com/anchor_in_depth/security.html)
+- [Sealevel Attacks](https://github.com/coral-xyz/sealevel-attacks) - Common vulnerabilities

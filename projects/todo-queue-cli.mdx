@@ -1,0 +1,476 @@
+---
+title: "Todo Queue CLI"
+description: "A command-line todo list application with persistent queue-based storage using Rust"
+---
+
+## Overview
+
+Todo Queue CLI is a minimalist command-line todo list manager that implements a FIFO (First-In-First-Out) queue data structure. Tasks are stored persistently in binary format using Borsh serialization, making it both efficient and reliable.
+
+## Key Features
+
+- **Queue-Based Task Management**: Tasks are completed in the order they were added (FIFO)
+- **Persistent Storage**: Todos are saved to disk using efficient Borsh binary serialization
+- **Custom Queue Implementation**: Hand-crafted linked-list queue using raw pointers for optimal performance
+- **Simple CLI Interface**: Three commands: `add`, `list`, and `done`
+- **Timestamp Tracking**: Each todo includes creation timestamp and unique ID
+
+## Architecture
+
+### Core Data Structures
+
+#### Todo Struct
+
+Represents a single todo item with metadata:
+
+```rust src/lib.rs
+#[derive(BorshDeserialize, BorshSerialize, Debug, Clone)]
+pub struct Todo {
+    pub id: u64,
+    pub description: String,
+    pub created_at: u64,
+}
+```
+
+<ParamField path="id" type="u64">
+  Unique identifier for the todo, typically the Unix timestamp when created
+</ParamField>
+
+<ParamField path="description" type="String">
+  The task description provided by the user
+</ParamField>
+
+<ParamField path="created_at" type="u64">
+  Unix timestamp (seconds since epoch) when the todo was created
+</ParamField>
+
+#### TodoQueue
+
+Generic queue wrapper that provides todo-specific functionality:
+
+```rust src/lib.rs
+pub struct TodoQueue<T> {
+    items: Queue<T>,
+}
+```
+
+### Low-Level Queue Implementation
+
+The underlying queue is implemented using a linked list with raw pointers for efficiency:
+
+```rust src/queue.rs
+struct Node<T> {
+    data: T,
+    next: Option<Box<Node<T>>>,
+}
+
+pub struct Queue<T> {
+    head: Option<Box<Node<T>>>,
+    tail: *mut Node<T>,
+    len: usize,
+}
+```
+
+<Note>
+  The queue implementation uses raw pointers (`*mut Node<T>`) for the tail to enable O(1) enqueue operations. This requires `unsafe` code but is carefully designed to maintain memory safety.
+</Note>
+
+## Public API
+
+### TodoQueue Methods
+
+<ParamField path="new" type="pub fn new() -> Self">
+  Creates a new empty todo queue.
+  
+  ```rust src/lib.rs
+  pub fn new() -> Self {
+      Self {
+          items: Queue::new(),
+      }
+  }
+  ```
+</ParamField>
+
+<ParamField path="enqueue" type="pub fn enqueue(&mut self, item: T)">
+  Adds a new item to the back of the queue.
+  
+  ```rust src/lib.rs
+  pub fn enqueue(&mut self, item: T) {
+      self.items.enqueue(item);
+  }
+  ```
+</ParamField>
+
+<ParamField path="dequeue" type="pub fn dequeue(&mut self) -> Option<T>">
+  Removes and returns the item at the front of the queue.
+  
+  ```rust src/lib.rs
+  pub fn dequeue(&mut self) -> Option<T> {
+      self.items.dequeue()
+  }
+  ```
+</ParamField>
+
+<ParamField path="peek" type="pub fn peek(&self) -> Option<&T>">
+  Returns a reference to the front item without removing it.
+  
+  ```rust src/lib.rs
+  pub fn peek(&self) -> Option<&T> {
+      self.items.peek()
+  }
+  ```
+</ParamField>
+
+<ParamField path="is_empty" type="pub fn is_empty(&self) -> bool">
+  Checks if the queue has no items.
+  
+  ```rust src/lib.rs
+  pub fn is_empty(&self) -> bool {
+      self.items.is_empty()
+  }
+  ```
+</ParamField>
+
+<ParamField path="len" type="pub fn len(&self) -> usize">
+  Returns the number of items in the queue.
+  
+  ```rust src/lib.rs
+  pub fn len(&self) -> usize {
+      self.items.len()
+  }
+  ```
+</ParamField>
+
+<ParamField path="iter" type="pub fn iter(&self) -> Vec<&T>">
+  Returns a vector of references to all items in queue order.
+  
+  ```rust src/lib.rs
+  pub fn iter(&self) -> Vec<&T> {
+      self.items.iterate_over()
+  }
+  ```
+</ParamField>
+
+### Persistence Methods
+
+These methods are available when `T` implements the required traits:
+
+<ParamField path="save" type="pub fn save(&self) -> Result<(), Error>">
+  Serializes the queue to `todo.bin` using Borsh format.
+  
+  ```rust src/lib.rs
+  pub fn save(&self) -> Result<(), Error> {
+      let mut file = File::create("todo.bin")?;
+      let items_refs = self.items.iterate_over();
+      let items: Vec<T> = items_refs.into_iter().cloned().collect();
+      let bytes = borsh::to_vec(&items)
+          .map_err(|e| Error::new(ErrorKind::Other, format!("serialization error: {e}")))?;
+      file.write_all(&bytes)
+  }
+  ```
+</ParamField>
+
+<ParamField path="load" type="pub fn load(&mut self) -> Result<(), Error>">
+  Deserializes the queue from `todo.bin`. Creates an empty queue if file doesn't exist.
+  
+  ```rust src/lib.rs
+  pub fn load(&mut self) -> Result<(), Error> {
+      let mut file = match File::open("todo.bin") {
+          Ok(f) => f,
+          Err(e) if e.kind() == ErrorKind::NotFound => {
+              // First run: no file yet, treat as empty queue.
+              return Ok(());
+          }
+          Err(e) => return Err(e),
+      };
+
+      let mut bytes = Vec::new();
+      file.read_to_end(&mut bytes)?;
+      let items: Vec<T> = borsh::from_slice(&bytes)
+          .map_err(|e| Error::new(ErrorKind::Other, format!("deserialization error: {e}")))?;
+
+      self.items = Queue::new();
+      for item in items {
+          self.items.enqueue(item);
+      }
+
+      Ok(())
+  }
+  ```
+</ParamField>
+
+## CLI Usage
+
+### Installation
+
+```bash
+cargo build --release
+```
+
+The binary will be available at `target/release/todo_queue_cli_rust`.
+
+### Commands
+
+<CodeGroup>
+```bash Add a Todo
+todo add "Buy groceries"
+todo add "Finish documentation"
+todo add "Review pull requests"
+```
+
+```bash List All Todos
+todo list
+# Output:
+# 0: Todo { id: 1709467200, description: "Buy groceries", created_at: 1709467200 }
+# 1: Todo { id: 1709467205, description: "Finish documentation", created_at: 1709467205 }
+# 2: Todo { id: 1709467210, description: "Review pull requests", created_at: 1709467210 }
+```
+
+```bash Complete a Todo
+todo done
+# Output:
+# Completed: Todo { id: 1709467200, description: "Buy groceries", created_at: 1709467200 }
+```
+
+```bash Empty Queue
+todo done
+# Output:
+# No todos to complete.
+```
+</CodeGroup>
+
+### Command Reference
+
+From the main.rs implementation:
+
+```rust src/main.rs
+fn print_usage() {
+    eprintln!("Usage:");
+    eprintln!("  todo add \"description\"   - Add a new todo");
+    eprintln!("  todo list                 - List all todos");
+    eprintln!("  todo done                 - Complete the next todo");
+}
+```
+
+## Implementation Details
+
+### Main Application Flow
+
+The CLI application follows this flow from src/main.rs:
+
+```rust src/main.rs
+fn main() {
+    let args: Vec<String> = env::args().collect();
+
+    if args.len() < 2 {
+        print_usage();
+        return;
+    }
+
+    let command = args[1].as_str();
+
+    let mut queue: TodoQueue<Todo> = TodoQueue::new();
+    if let Err(e) = queue.load() {
+        eprintln!("Failed to load existing todos: {e}");
+    }
+
+    match command {
+        "add" => { /* ... */ }
+        "list" => { /* ... */ }
+        "done" => { /* ... */ }
+        _ => { print_usage(); }
+    }
+}
+```
+
+### Add Command Implementation
+
+```rust src/main.rs
+"add" => {
+    if args.len() < 3 {
+        eprintln!("Please provide a description for the todo.");
+        return;
+    }
+
+    let description = args[2..].join(" ");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let todo = Todo {
+        id: now,
+        description,
+        created_at: now,
+    };
+
+    queue.enqueue(todo);
+
+    if let Err(e) = queue.save() {
+        eprintln!("Failed to save todo queue: {e}");
+    }
+}
+```
+
+### List Command Implementation
+
+```rust src/main.rs
+"list" => {
+    if queue.is_empty() {
+        println!("No pending todos.");
+        return;
+    }
+
+    for (index, todo) in queue.iter().iter().enumerate() {
+        println!("{index}: {:?}", todo);
+    }
+}
+```
+
+### Done Command Implementation
+
+```rust src/main.rs
+"done" => match queue.dequeue() {
+    Some(todo) => {
+        println!("Completed: {:?}", todo);
+        if let Err(e) = queue.save() {
+            eprintln!("Failed to save todo queue: {e}");
+        }
+    }
+    None => {
+        println!("No todos to complete.");
+    }
+}
+```
+
+## Low-Level Queue Operations
+
+### Enqueue (O(1))
+
+```rust src/queue.rs
+pub fn enqueue(&mut self, data: T) {
+    let mut new_node = Box::new(Node { data, next: None });
+    let raw_node: *mut Node<T> = &mut *new_node;
+    if self.tail.is_null() {
+        self.head = Some(new_node);
+    } else {
+        unsafe {
+            (*self.tail).next = Some(new_node);
+        }
+    }
+    self.tail = raw_node;
+    self.len += 1;
+}
+```
+
+### Dequeue (O(1))
+
+```rust src/queue.rs
+pub fn dequeue(&mut self) -> Option<T> {
+    let old_head = self.head.take()?;
+    self.head = old_head.next;
+    if self.head.is_none() {
+        self.tail = std::ptr::null_mut();
+    }
+    self.len -= 1;
+    Some(old_head.data)
+}
+```
+
+### Iteration
+
+```rust src/queue.rs
+pub fn iterate_over(&self) -> Vec<&T> {
+    let mut items = Vec::new();
+    let mut current = self.head.as_ref();
+    while let Some(node) = current {
+        items.push(&node.data);
+        current = node.next.as_ref();
+    }
+    items
+}
+```
+
+## Dependencies
+
+```toml Cargo.toml
+[dependencies]
+borsh = {version = "1.6.0", features = ["derive"]}
+```
+
+The project has minimal dependencies:
+
+- **borsh**: Used for efficient binary serialization of the todo queue to disk
+- Standard library: `std::fs`, `std::io`, `std::env`, `std::time` for file I/O and system operations
+
+## Technical Characteristics
+
+### Performance
+
+- **Enqueue**: O(1) - Constant time insertion at tail
+- **Dequeue**: O(1) - Constant time removal from head
+- **Peek**: O(1) - Constant time access to front
+- **Iteration**: O(n) - Linear time to traverse all items
+- **Serialization**: O(n) - Linear time to serialize all items
+
+### Memory Safety
+
+The queue implementation uses `unsafe` code for raw pointer manipulation, but maintains safety through careful invariants:
+
+- The `tail` pointer is always valid or null
+- The `tail` always points to the last node when non-null
+- All node allocations are managed by `Box` for automatic cleanup
+- Raw pointers are never dereferenced when null
+
+### Storage Format
+
+Todos are stored in `todo.bin` using Borsh serialization:
+
+- Binary format for efficiency
+- Self-describing with length prefixes
+- Platform-independent encoding
+- Supports versioning through schema evolution
+
+## Use Cases
+
+- **Personal Task Management**: Simple FIFO todo list for daily tasks
+- **Queue Learning**: Educational example of custom queue implementation
+- **CLI Tool Development**: Template for building Rust CLI applications
+- **Data Structure Study**: Reference implementation of pointer-based queue
+
+## Design Decisions
+
+### Why a Queue?
+
+The FIFO structure enforces task completion discipline - you must finish (or skip) tasks in the order you added them. This prevents task hoarding and encourages consistent progress.
+
+### Why Raw Pointers?
+
+The queue uses raw pointers for the tail reference to achieve O(1) enqueue operations while maintaining owned nodes in `Box`. This is a common pattern in Rust data structures and demonstrates safe usage of `unsafe` code.
+
+### Why Borsh?
+
+Borsh provides:
+- Deterministic serialization
+- Excellent performance
+- Small binary size
+- Wide adoption in the Rust/Solana ecosystem
+
+## Future Enhancements
+
+Potential improvements could include:
+
+- Priority levels or categories
+- Due dates and reminders
+- Task editing capabilities
+- Multiple queue support
+- Rich terminal UI with colors
+- Task filtering and search
+
+## References
+
+The queue implementation is based on the article: [Implementing a Simple and Efficient Queue in Rust](https://medium.com/@olcay.d.cabbas/implementing-a-simple-and-efficient-queue-in-rust-using-e33dc9cb9123) (src/queue.rs:1-2)
+
+## Author
+
+Built as part of the Turbin3 Q1 2026 Accelerator Program.

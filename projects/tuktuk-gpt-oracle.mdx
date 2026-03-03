@@ -1,0 +1,722 @@
+---
+title: "TukTuk GPT Oracle"
+description: "An AI-powered oracle integration using Solana GPT Oracle and TukTuk scheduler for automated agent interactions"
+---
+
+## Overview
+
+TukTuk GPT Oracle is a smart contract that integrates the Solana GPT Oracle with the TukTuk task scheduler to create autonomous AI agents on Solana. The program enables on-chain programs to interact with large language models (LLMs) and schedule automated agent interactions.
+
+**Program ID**: `DvdmHN2XpPSzSNE8y3ieb13Emr6irm6gmHjEDe3mbe4g`
+
+### Key Features
+
+- On-chain AI agent initialization
+- LLM interaction through Solana GPT Oracle
+- Task scheduling with TukTuk
+- Callback handling for asynchronous AI responses
+- Configurable agent descriptions
+- Automated task execution
+
+### Dependencies
+
+```toml
+anchor-lang = "0.31.1"
+solana-gpt-oracle = { version = "0.1.1", features = ["cpi"] }
+tuktuk-program = { git = "https://github.com/helium/tuktuk.git", rev = "112afe5e80aff8199c3b779203b76b35d97c42d1" }
+```
+
+## Architecture
+
+### State Structure
+
+The program maintains a single agent state account:
+
+```rust src/state.rs
+#[account]
+pub struct Agent {
+    pub context: Pubkey,
+}
+```
+
+**Fields**:
+- `context` - Reference to the LLM context account from Solana GPT Oracle
+
+**PDA Seeds**:
+```rust
+seeds = [b"agent"]
+```
+
+### Agent Description
+
+The agent behavior is defined in the program:
+
+```rust src/lib.rs
+const AGENT_DESC: &str = "You maybe a helpful assistant.";
+```
+
+This description is passed to the Solana GPT Oracle to initialize the AI agent's context.
+
+## Program Instructions
+
+### Initialize
+
+Creates and initializes an AI agent with a context account.
+
+```rust src/lib.rs
+pub fn initialize(ctx: Context<Initialize>) -> Result<()> {
+    ctx.accounts.initialize(AGENT_DESC.to_string())
+}
+```
+
+**Accounts**:
+
+```rust src/instructions/solanagpt.rs
+#[derive(Accounts)]
+pub struct Initialize<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    
+    #[account(
+        init,
+        payer = payer,
+        space = 8 + 32,
+        seeds = [b"agent"],
+        bump
+    )]
+    pub agent: Account<'info, Agent>,
+    
+    #[account(mut)]
+    pub llm_context: AccountInfo<'info>,
+    
+    #[account(mut)]
+    pub counter: Account<'info, Counter>,
+    
+    pub system_program: Program<'info, System>,
+    
+    #[account(address = solana_gpt_oracle::ID)]
+    pub oracle_program: AccountInfo<'info>,
+}
+```
+
+**Process**:
+1. Creates the agent PDA account
+2. Calls Solana GPT Oracle to create LLM context
+3. Stores the context reference in agent state
+
+<CodeGroup>
+```rust Implementation
+impl<'info> Initialize<'info> {
+    pub fn initialize(&mut self, agent_desc: String) -> Result<()> {
+        self.agent.context = self.llm_context.key();
+        
+        // CPI to Solana GPT Oracle
+        let cpi_program = self.oracle_program.to_account_info();
+        let cpi_accounts = solana_gpt_oracle::cpi::accounts::CreateLlmContext {
+            payer: self.payer.to_account_info(),
+            counter: self.counter.to_account_info(),
+            context_account: self.llm_context.to_account_info(),
+            system_program: self.system_program.to_account_info(),
+        };
+        let cpi_ctx = CpiContext::new(cpi_program, cpi_accounts);
+        solana_gpt_oracle::cpi::create_llm_context(cpi_ctx, agent_desc)?;
+        
+        Ok(())
+    }
+}
+```
+
+```typescript TypeScript Client
+import { Program, AnchorProvider } from '@coral-xyz/anchor';
+import { PublicKey } from '@solana/web3.js';
+
+const [agentPDA] = PublicKey.findProgramAddressSync(
+  [Buffer.from('agent')],
+  program.programId
+);
+
+const tx = await program.methods
+  .initialize()
+  .accounts({
+    payer: wallet.publicKey,
+    agent: agentPDA,
+    llmContext: llmContextAccount,
+    counter: counterAccount,
+    systemProgram: SystemProgram.programId,
+    oracleProgram: SOLANA_GPT_ORACLE_ID,
+  })
+  .rpc();
+```
+</CodeGroup>
+
+### Interact Agent
+
+Sends a message to the AI agent and receives an asynchronous response.
+
+```rust src/lib.rs
+pub fn interact_agent(ctx: Context<InteractAgent>, text: String) -> Result<()> {
+    ctx.accounts.interact_agent(text)
+}
+```
+
+**Accounts**:
+
+```rust src/instructions/solanagpt.rs
+#[derive(Accounts)]
+#[instruction(text: String)]
+pub struct InteractAgent<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    
+    #[account(mut)]
+    pub interaction: AccountInfo<'info>,
+    
+    #[account(seeds = [b"agent"], bump)]
+    pub agent: Account<'info, Agent>,
+    
+    #[account(address = agent.context)]
+    pub context_account: Account<'info, ContextAccount>,
+    
+    #[account(address = solana_gpt_oracle::ID)]
+    pub oracle_program: AccountInfo<'info>,
+    
+    pub system_program: Program<'info, System>,
+}
+```
+
+**Parameters**:
+- `text` - The message/prompt to send to the AI agent
+
+**Process**:
+1. Validates agent account and context
+2. Makes CPI call to Solana GPT Oracle's `interact_with_llm`
+3. Specifies callback instruction for receiving the response
+4. Oracle processes query asynchronously and calls back
+
+<CodeGroup>
+```rust Implementation
+impl<'info> InteractAgent<'info> {
+    pub fn interact_agent(&mut self, text: String) -> Result<()> {
+        let cpi_program = self.oracle_program.to_account_info();
+        let cpi_accounts = solana_gpt_oracle::cpi::accounts::InteractWithLlm {
+            payer: self.payer.to_account_info(),
+            interaction: self.interaction.to_account_info(),
+            context_account: self.context_account.to_account_info(),
+            system_program: self.system_program.to_account_info(),
+        };
+        let cpi_ctx = CpiContext::new(cpi_program, cpi_accounts);
+        
+        // Set callback discriminator
+        let disc: [u8; 8] = crate::instruction::CallbackFromAgent::DISCRIMINATOR
+            .try_into()
+            .expect("Discriminator must be 8 bytes");
+        
+        solana_gpt_oracle::cpi::interact_with_llm(
+            cpi_ctx, 
+            text, 
+            ID, 
+            disc, 
+            None
+        )?;
+        
+        Ok(())
+    }
+}
+```
+
+```typescript TypeScript Client
+const tx = await program.methods
+  .interactAgent("What is the current price of SOL?")
+  .accounts({
+    payer: wallet.publicKey,
+    interaction: interactionAccount,
+    agent: agentPDA,
+    contextAccount: contextAccount,
+    oracleProgram: SOLANA_GPT_ORACLE_ID,
+    systemProgram: SystemProgram.programId,
+  })
+  .rpc();
+
+// Response will be delivered via callback_from_agent
+```
+</CodeGroup>
+
+<Info>
+**Asynchronous Flow**: The `interact_agent` instruction initiates the request, but the response is delivered asynchronously via the `callback_from_agent` instruction.
+</Info>
+
+### Callback From Agent
+
+Receives the AI response from the Solana GPT Oracle.
+
+```rust src/lib.rs
+pub fn callback_from_agent(ctx: Context<CallbackFromAgent>, response: String) -> Result<()> {
+    ctx.accounts.callback_from_agent(response)
+}
+```
+
+**Accounts**:
+
+```rust src/instructions/solanagpt.rs
+#[derive(Accounts)]
+pub struct CallbackFromAgent<'info> {
+    pub identity: Account<'info, Identity>,
+}
+```
+
+**Parameters**:
+- `response` - The AI-generated response string
+
+**Process**:
+1. Validates the callback comes from the oracle (identity must be signer)
+2. Logs the AI response
+3. Can be extended to process the response further
+
+<CodeGroup>
+```rust Implementation
+impl<'info> CallbackFromAgent<'info> {
+    pub fn callback_from_agent(&mut self, response: String) -> Result<()> {
+        // Verify callback is from LLM program
+        if !self.identity.to_account_info().is_signer {
+            return Err(ProgramError::InvalidAccountData.into());
+        }
+        
+        // Process the AI response
+        msg!("Agent Response: {:?}", response);
+        
+        Ok(())
+    }
+}
+```
+</CodeGroup>
+
+<Warning>
+**Security**: This instruction should only be callable by the Solana GPT Oracle identity. Always verify `identity.is_signer` to prevent unauthorized callbacks.
+</Warning>
+
+### Schedule
+
+Schedules automated agent interactions using the TukTuk task scheduler.
+
+```rust src/lib.rs
+pub fn schedule(
+    ctx: Context<Schedule>, 
+    text: String, 
+    task_id: u16
+) -> Result<()> {
+    ctx.accounts.schedule(text, task_id, &ctx.bumps)
+}
+```
+
+**Accounts**:
+
+```rust src/instructions/schedule.rs
+#[derive(Accounts)]
+pub struct Schedule<'info> {
+    #[account(mut)]
+    pub user: Signer<'info>,
+    
+    #[account(mut)]
+    pub interaction: AccountInfo<'info>,
+    
+    #[account(seeds = [b"agent"], bump)]
+    pub agent: Account<'info, Agent>,
+    
+    #[account(address = agent.context)]
+    pub context_account: Account<'info, ContextAccount>,
+    
+    #[account(address = solana_gpt_oracle::ID)]
+    pub oracle_program: AccountInfo<'info>,
+    
+    #[account(mut)]
+    pub task_queue: UncheckedAccount<'info>,
+    
+    pub task_queue_authority: UncheckedAccount<'info>,
+    
+    #[account(mut)]
+    pub task: UncheckedAccount<'info>,
+    
+    #[account(
+        mut,
+        seeds = [b"queue_authority"],
+        bump
+    )]
+    pub queue_authority: AccountInfo<'info>,
+    
+    pub system_program: Program<'info, System>,
+    pub tuktuk_program: Program<'info, Tuktuk>,
+}
+```
+
+**Parameters**:
+- `text` - The prompt/message to schedule
+- `task_id` - Unique identifier for the scheduled task
+
+**Process**:
+1. Compiles a transaction with `interact_agent` instruction
+2. Creates TukTuk task with the compiled transaction
+3. Sets trigger (TriggerV0::Now for immediate execution)
+4. Configures crank reward and task parameters
+
+<CodeGroup>
+```rust Implementation
+impl<'info> Schedule<'info> {
+    pub fn schedule(&mut self, text: String, task_id: u16, bumps: &ScheduleBumps) -> Result<()> {
+        // Compile transaction for interact_agent
+        let (compiled_tx, _) = compile_transaction(
+            vec![Instruction {
+                program_id: crate::ID,
+                accounts: crate::__cpi_client_accounts_interact_agent::InteractAgent {
+                    payer: self.user.to_account_info(),
+                    interaction: self.interaction.to_account_info(),
+                    agent: self.agent.to_account_info(),
+                    context_account: self.context_account.to_account_info(),
+                    oracle_program: self.oracle_program.to_account_info(),
+                    system_program: self.system_program.to_account_info(),
+                }
+                .to_account_metas(None)
+                .to_vec(),
+                data: crate::instruction::InteractAgent { text }.data(),
+            }],
+            vec![],
+        )
+        .unwrap();
+        
+        // Queue task in TukTuk
+        queue_task_v0(
+            CpiContext::new_with_signer(
+                self.tuktuk_program.to_account_info(),
+                QueueTaskV0 {
+                    payer: self.user.to_account_info(),
+                    queue_authority: self.queue_authority.to_account_info(),
+                    task_queue: self.task_queue.to_account_info(),
+                    task_queue_authority: self.task_queue_authority.to_account_info(),
+                    task: self.task.to_account_info(),
+                    system_program: self.system_program.to_account_info(),
+                },
+                &[["queue_authority".as_bytes(), &[bumps.queue_authority]]],
+            ),
+            QueueTaskArgsV0 {
+                trigger: TriggerV0::Now,
+                transaction: TransactionSourceV0::CompiledV0(compiled_tx),
+                crank_reward: Some(1000002),
+                free_tasks: 1,
+                id: task_id,
+                description: "test".to_string(),
+            },
+        )?;
+        Ok(())
+    }
+}
+```
+
+```typescript TypeScript Client
+const tx = await program.methods
+  .schedule("Daily market analysis", 1)
+  .accounts({
+    user: wallet.publicKey,
+    interaction: interactionAccount,
+    agent: agentPDA,
+    contextAccount: contextAccount,
+    oracleProgram: SOLANA_GPT_ORACLE_ID,
+    taskQueue: taskQueueAccount,
+    taskQueueAuthority: taskQueueAuthority,
+    task: taskAccount,
+    queueAuthority: queueAuthorityPDA,
+    systemProgram: SystemProgram.programId,
+    tuktukProgram: TUKTUK_PROGRAM_ID,
+  })
+  .rpc();
+```
+</CodeGroup>
+
+<Tabs>
+  <Tab title="Trigger Types">
+    ```rust
+    pub enum TriggerV0 {
+        Now,           // Execute immediately
+        Timestamp(i64), // Execute at specific time
+        Slot(u64),     // Execute at specific slot
+    }
+    ```
+  </Tab>
+  <Tab title="Task Configuration">
+    ```rust
+    QueueTaskArgsV0 {
+        trigger: TriggerV0::Now,
+        transaction: TransactionSourceV0::CompiledV0(compiled_tx),
+        crank_reward: Some(1000002), // Reward for task execution
+        free_tasks: 1,
+        id: task_id,
+        description: "Scheduled agent interaction",
+    }
+    ```
+  </Tab>
+</Tabs>
+
+## Integration Patterns
+
+### Basic AI Interaction
+
+<Steps>
+  <Step title="Initialize Agent">
+    Create the agent with a description defining its behavior.
+    ```typescript
+    await program.methods.initialize().accounts({...}).rpc();
+    ```
+  </Step>
+  
+  <Step title="Send Query">
+    Interact with the agent by sending a text prompt.
+    ```typescript
+    await program.methods
+      .interactAgent("What is the weather?")
+      .accounts({...})
+      .rpc();
+    ```
+  </Step>
+  
+  <Step title="Receive Response">
+    The oracle will call back with the AI response.
+    ```rust
+    // Handled automatically by callback_from_agent
+    msg!("Agent Response: {:?}", response);
+    ```
+  </Step>
+</Steps>
+
+### Scheduled Automation
+
+<Steps>
+  <Step title="Initialize Components">
+    Set up the agent and TukTuk task queue.
+  </Step>
+  
+  <Step title="Schedule Task">
+    Create a scheduled task with your query.
+    ```typescript
+    await program.methods
+      .schedule("Daily summary", taskId)
+      .accounts({...})
+      .rpc();
+    ```
+  </Step>
+  
+  <Step title="Automated Execution">
+    TukTuk crank executes the task at the specified time/trigger.
+  </Step>
+</Steps>
+
+## Oracle Integration
+
+### Solana GPT Oracle
+
+The program integrates with [Solana GPT Oracle](https://github.com/solana-gpt/oracle) for AI capabilities:
+
+<CardGroup cols={2}>
+  <Card title="Create Context" icon="brain">
+    Initializes an LLM context with agent description
+    ```rust
+    solana_gpt_oracle::cpi::create_llm_context(ctx, desc)
+    ```
+  </Card>
+  
+  <Card title="Interact" icon="messages">
+    Sends queries and receives async responses
+    ```rust
+    solana_gpt_oracle::cpi::interact_with_llm(ctx, text, callback_id, disc, opts)
+    ```
+  </Card>
+</CardGroup>
+
+**Oracle Accounts**:
+- `ContextAccount` - Stores conversation history and agent configuration
+- `Counter` - Tracks interaction count
+- `Identity` - Oracle identity for signing callbacks
+
+### TukTuk Scheduler
+
+The program uses [TukTuk](https://github.com/helium/tuktuk) for task scheduling:
+
+<CardGroup cols={2}>
+  <Card title="Task Queue" icon="list">
+    Manages scheduled tasks
+    ```rust
+    initialize_task_queue_v0(ctx)
+    ```
+  </Card>
+  
+  <Card title="Queue Task" icon="clock">
+    Adds tasks with triggers
+    ```rust
+    queue_task_v0(ctx, args)
+    ```
+  </Card>
+</CardGroup>
+
+**TukTuk Features**:
+- Time-based triggers (Now, Timestamp, Slot)
+- Crank rewards for decentralized execution
+- Transaction compilation and storage
+- Free task allocation
+
+## Use Cases
+
+<Accordion title="Automated Trading Assistant" icon="chart-line">
+  Schedule periodic market analysis queries:
+  ```rust
+  schedule(
+      "Analyze SOL/USDC price action and provide trading signals",
+      task_id
+  )
+  ```
+  The agent can provide insights at regular intervals without manual intervention.
+</Accordion>
+
+<Accordion title="Smart Contract Monitor" icon="shield-check">
+  Query agent about on-chain events:
+  ```rust
+  interact_agent(
+      "Summarize recent governance proposals in the DAO"
+  )
+  ```
+  Get AI-generated summaries of complex on-chain data.
+</Accordion>
+
+<Accordion title="Customer Support Bot" icon="headset">
+  Create an on-chain customer service agent:
+  ```rust
+  initialize() // with description: "You are a helpful customer support agent..."
+  interact_agent("How do I stake my tokens?")
+  ```
+  Provide 24/7 automated support for protocol users.
+</Accordion>
+
+<Accordion title="Data Aggregation" icon="database">
+  Schedule regular data collection and analysis:
+  ```rust
+  schedule(
+      "Aggregate TVL data from top 10 Solana protocols",
+      task_id
+  )
+  ```
+  Automate periodic data gathering and reporting.
+</Accordion>
+
+## Architecture Diagram
+
+```mermaid
+graph TD
+    A[User/Client] -->|initialize| B[TukTuk GPT Oracle Program]
+    B -->|create_llm_context| C[Solana GPT Oracle]
+    A -->|interact_agent| B
+    B -->|interact_with_llm| C
+    C -->|callback_from_agent| B
+    B -->|log response| D[On-chain Logs]
+    A -->|schedule| B
+    B -->|queue_task_v0| E[TukTuk Scheduler]
+    E -->|execute at trigger| B
+```
+
+## Development
+
+### Build and Deploy
+
+```bash
+# Build the program
+anchor build
+
+# Deploy to devnet
+anchor deploy --provider.cluster devnet
+
+# Run tests
+anchor test
+```
+
+### Configuration
+
+```toml Anchor.toml
+[programs.localnet]
+tuktuk_gpt_oracle = "DvdmHN2XpPSzSNE8y3ieb13Emr6irm6gmHjEDe3mbe4g"
+
+[programs.devnet]
+tuktuk_gpt_oracle = "DvdmHN2XpPSzSNE8y3ieb13Emr6irm6gmHjEDe3mbe4g"
+```
+
+## Security Considerations
+
+<Warning>
+**Callback Validation**: Always verify that `callback_from_agent` is called by the legitimate oracle identity. The current implementation checks `identity.is_signer`.
+</Warning>
+
+<CardGroup cols={2}>
+  <Card title="PDA Security" icon="lock">
+    Agent and queue authority use PDAs to ensure only the program can sign.
+  </Card>
+  
+  <Card title="Oracle Trust" icon="handshake">
+    Trust is placed in the Solana GPT Oracle for accurate AI responses.
+  </Card>
+  
+  <Card title="Task Authorization" icon="user-shield">
+    Only authorized users can schedule tasks (requires signer).
+  </Card>
+  
+  <Card title="Callback Integrity" icon="certificate">
+    Callback discriminator ensures responses route to correct handler.
+  </Card>
+</CardGroup>
+
+### Best Practices
+
+1. **Validate Identity**: Always check callback signer in `callback_from_agent`
+2. **Rate Limiting**: Consider implementing limits on interaction frequency
+3. **Cost Management**: Monitor crank rewards and task execution costs
+4. **Context Management**: Regularly clean up or archive old context accounts
+
+## Limitations
+
+<Note>
+**Current Limitations**:
+- Agent description is hardcoded in the program
+- Callback processing is basic (only logs response)
+- No built-in conversation history management
+- Scheduled tasks use simple triggers (no cron-like scheduling)
+</Note>
+
+## Future Enhancements
+
+Potential improvements:
+
+- Dynamic agent descriptions per user
+- Response processing and storage
+- Multi-turn conversation support
+- Advanced scheduling with cron patterns
+- Integration with more oracle providers
+- Response validation and verification
+
+## Source Code
+
+<Card title="GitHub Repository" icon="github" href="https://github.com/your-org/tuktuk_gpt_oracle">
+  View the complete source code and contribute to the project
+</Card>
+
+## Related Resources
+
+<CardGroup cols={2}>
+  <Card title="Solana GPT Oracle" icon="link" href="https://github.com/solana-gpt/oracle">
+    Official Solana GPT Oracle documentation
+  </Card>
+  
+  <Card title="TukTuk Scheduler" icon="link" href="https://github.com/helium/tuktuk">
+    TukTuk task scheduling framework
+  </Card>
+  
+  <Card title="Anchor Framework" icon="link" href="https://www.anchor-lang.com/">
+    Anchor framework documentation
+  </Card>
+  
+  <Card title="Solana Cookbook" icon="link" href="https://solanacookbook.com/">
+    Solana development resources
+  </Card>
+</CardGroup>

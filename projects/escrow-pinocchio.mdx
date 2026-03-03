@@ -1,0 +1,428 @@
+---
+title: "Escrow Pinocchio"
+description: "A high-performance token escrow program built with Pinocchio framework for Solana"
+---
+
+## Overview
+
+Escrow Pinocchio is a lightweight, gas-efficient token escrow smart contract built using the Pinocchio framework. The program enables trustless peer-to-peer token swaps between two parties without requiring an intermediary.
+
+**Program ID**: `4ibrEMW5F6hKnkW4jVedswYv6H6VtwPN6ar6dvXDN1mT`
+
+### Key Features
+
+- Zero-copy account deserialization for optimal performance
+- Two instruction set versions (V1 and V2 with wincode serialization)
+- Trustless atomic token swaps
+- Cancellable escrow agreements
+- PDA-based vault security
+
+### Dependencies
+
+```toml
+pinocchio = "0.10.2"
+pinocchio-system = "0.5.0"
+pinocchio-token = "0.5.0"
+pinocchio-pubkey = "0.3.0"
+pinocchio-log = "0.5.1"
+pinocchio-associated-token-account = "0.3.0"
+wincode = { version = "0.4.5", features = ["derive"] }
+```
+
+## Architecture
+
+### State Structure
+
+The program uses a single state account to track escrow agreements:
+
+```rust src/state/escrow.rs
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Escrow {
+    maker: [u8; 32],
+    mint_a: [u8; 32],
+    mint_b: [u8; 32],
+    amount_to_receive: [u8; 8],
+    amount_to_give: [u8; 8],
+    pub bump: u8,
+}
+```
+
+**Account Size**: 113 bytes (32 + 32 + 32 + 8 + 8 + 1)
+
+**Fields**:
+- `maker` - The pubkey of the user who created the escrow
+- `mint_a` - Token mint that maker is offering
+- `mint_b` - Token mint that maker wants to receive
+- `amount_to_receive` - Amount of token B required to complete the swap
+- `amount_to_give` - Amount of token A locked in escrow
+- `bump` - PDA bump seed for the escrow account
+
+### PDA Structure
+
+The escrow account is derived using:
+
+```rust
+seeds = [b"escrow", maker.pubkey, bump]
+```
+
+## Instructions
+
+### Make (V1)
+
+Creates a new escrow and locks tokens from the maker.
+
+```rust src/instructions/make.rs
+pub fn process_make_instruction(
+    accounts: &[AccountView], 
+    data: &[u8]
+) -> ProgramResult
+```
+
+**Accounts**:
+1. `maker` (signer, writable) - The user creating the escrow
+2. `mint_a` (read-only) - Token mint being offered
+3. `mint_b` (read-only) - Token mint being requested
+4. `escrow_account` (writable) - PDA escrow state account
+5. `maker_ata` (writable) - Maker's token account for mint A
+6. `escrow_ata` (writable) - Escrow's token account (vault)
+7. `system_program` - System program
+8. `token_program` - Token program
+9. `associated_token_program` - Associated Token program
+
+**Instruction Data**:
+```rust
+[discriminator: u8, bump: u8, amount_to_receive: u64, amount_to_give: u64]
+```
+
+**Process**:
+1. Validates maker owns the token account for mint A
+2. Creates the escrow PDA account
+3. Initializes escrow state with trade parameters
+4. Creates an associated token account for the escrow
+5. Transfers tokens from maker to escrow vault
+
+<CodeGroup>
+```rust Example Usage
+let make_data = [
+    vec![0u8],                              // discriminator
+    vec![bump],                             // bump seed
+    amount_to_receive.to_le_bytes().to_vec(), // 100000000
+    amount_to_give.to_le_bytes().to_vec(),    // 500000000
+].concat();
+
+let make_ix = Instruction {
+    program_id: PROGRAM_ID,
+    accounts: vec![
+        AccountMeta::new(maker.pubkey(), true),
+        AccountMeta::new(mint_a, false),
+        AccountMeta::new(mint_b, false),
+        AccountMeta::new(escrow_pda, false),
+        AccountMeta::new(maker_ata_a, false),
+        AccountMeta::new(vault, false),
+        AccountMeta::new(system_program::ID, false),
+        AccountMeta::new(token_program::ID, false),
+        AccountMeta::new(associated_token_program::ID, false),
+    ],
+    data: make_data,
+};
+```
+</CodeGroup>
+
+### Take (V1)
+
+Accepts an escrow offer and completes the atomic swap.
+
+```rust src/instructions/take.rs
+pub fn process_take_instruction(
+    accounts: &[AccountView], 
+    data: &[u8]
+) -> ProgramResult
+```
+
+**Accounts**:
+1. `maker` (read-only) - Original escrow creator
+2. `taker` (signer, writable) - User accepting the offer
+3. `mint_a` (read-only) - Token mint A
+4. `mint_b` (read-only) - Token mint B
+5. `escrow_account` (writable) - Escrow state account
+6. `maker_ata_b` (writable) - Maker's token account for mint B
+7. `taker_ata_b` (writable) - Taker's token account for mint B
+8. `taker_ata_a` (writable) - Taker's token account for mint A
+9. `escrow_ata` (writable) - Escrow vault
+10. `system_program` - System program
+11. `token_program` - Token program
+
+**Process**:
+1. Validates escrow state matches expected parameters
+2. Transfers tokens from escrow to taker (mint A)
+3. Transfers tokens from taker to maker (mint B)
+4. Closes the escrow vault
+5. Returns lamports to maker and closes escrow account
+
+<CodeGroup>
+```rust Example Usage
+let take_data = [vec![1u8], vec![bump]].concat();
+
+let take_ix = Instruction {
+    program_id: PROGRAM_ID,
+    accounts: vec![
+        AccountMeta::new(maker.pubkey(), false),
+        AccountMeta::new(taker.pubkey(), true),
+        AccountMeta::new(mint_a, false),
+        AccountMeta::new(mint_b, false),
+        AccountMeta::new(escrow_pda, false),
+        AccountMeta::new(maker_ata_b, false),
+        AccountMeta::new(taker_ata_b, false),
+        AccountMeta::new(taker_ata_a, false),
+        AccountMeta::new(vault, false),
+        AccountMeta::new(system_program::ID, false),
+        AccountMeta::new(token_program::ID, false),
+    ],
+    data: take_data,
+};
+```
+</CodeGroup>
+
+### Cancel (V1)
+
+Cancels an escrow and returns tokens to the maker.
+
+```rust src/instructions/cancel.rs
+pub fn process_cancel_instruction(
+    accounts: &[AccountView], 
+    data: &[u8]
+) -> ProgramResult
+```
+
+**Accounts**:
+1. `maker` (signer, writable) - Original escrow creator
+2. `mint_a` (read-only) - Token mint A
+3. `maker_ata` (writable) - Maker's token account
+4. `escrow_account` (writable) - Escrow state
+5. `escrow_ata` (writable) - Escrow vault
+6. `system_program` - System program
+7. `token_program` - Token program
+
+**Process**:
+1. Validates maker is the escrow creator
+2. Transfers all tokens from escrow back to maker
+3. Closes the escrow vault
+4. Returns lamports to maker
+
+<CodeGroup>
+```rust Example Usage
+let cancel_data = [vec![2u8], vec![bump]].concat();
+
+let cancel_ix = Instruction {
+    program_id: PROGRAM_ID,
+    accounts: vec![
+        AccountMeta::new(maker.pubkey(), true),
+        AccountMeta::new(mint_a, false),
+        AccountMeta::new(maker_ata_a, false),
+        AccountMeta::new(escrow_pda, false),
+        AccountMeta::new(vault, false),
+        AccountMeta::new(system_program::ID, false),
+        AccountMeta::new(token_program::ID, false),
+    ],
+    data: cancel_data,
+};
+```
+</CodeGroup>
+
+## V2 Instructions (Wincode Serialization)
+
+The V2 instruction set uses the `wincode` library for more efficient serialization.
+
+### MakeV2
+
+<Tabs>
+  <Tab title="Function Signature">
+    ```rust src/instructions/makev2.rs
+    pub fn process_make_v2_instruction(
+        accounts: &[AccountView], 
+        data: &[u8]
+    ) -> ProgramResult
+    ```
+  </Tab>
+  <Tab title="Data Structure">
+    ```rust
+    #[derive(SchemaRead)]
+    struct MakeV2Data {
+        pub bump: u8,
+        pub amount_to_receive: [u8; 8],
+        pub amount_to_give: [u8; 8],
+    }
+    ```
+  </Tab>
+  <Tab title="Usage">
+    ```rust
+    let make_v2_data = MakeV2Data {
+        bump,
+        amount_to_receive: 100000000u64.to_le_bytes(),
+        amount_to_give: 500000000u64.to_le_bytes(),
+    };
+    let serialized = wincode::serialize(&make_v2_data)?;
+    let instruction_data = [vec![3u8], serialized].concat();
+    ```
+  </Tab>
+</Tabs>
+
+**Discriminator**: `3`
+
+Same account structure and process as `Make` but with wincode-serialized data.
+
+### TakeV2
+
+**Discriminator**: `4`
+
+```rust
+#[derive(SchemaRead)]
+struct TakeV2Data {
+    pub bump: u8,
+}
+```
+
+### CancelV2
+
+**Discriminator**: `5`
+
+```rust
+#[derive(SchemaRead)]
+struct CancelV2Data {
+    pub bump: u8,
+}
+```
+
+## Testing
+
+The program includes comprehensive tests using LiteSVM for fast, lightweight testing.
+
+<Note>
+Tests are located in `src/tests/mod.rs` and use the LiteSVM testing framework for efficient local validation.
+</Note>
+
+### Running Tests
+
+```bash
+# Build the program first
+cargo build-sbf
+
+# Run all tests
+cargo test
+```
+
+### Test Coverage
+
+The test suite includes:
+
+- `test_make_instruction` - Creates escrow successfully
+- `test_cancel_instruction` - Cancels escrow and returns tokens
+- `test_take_instruction` - Completes atomic swap
+- `test_makev2_instruction` - V2 instruction with wincode
+- `test_takev2_instruction` - V2 take with wincode
+- `test_cancelv2_instruction` - V2 cancel with wincode
+
+<CodeGroup>
+```rust Test Setup
+fn setup() -> (LiteSVM, Keypair) {
+    let mut svm = LiteSVM::new();
+    let payer = Keypair::new();
+    
+    svm.airdrop(&payer.pubkey(), 10 * LAMPORTS_PER_SOL)
+        .expect("Airdrop failed");
+    
+    let so_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/sbpf-solana-solana/release/escrow.so");
+    
+    let program_data = std::fs::read(so_path)
+        .expect("Failed to read program SO file");
+    
+    svm.add_program(PROGRAM_ID, &program_data)
+        .expect("Failed to add program");
+    
+    (svm, payer)
+}
+```
+</CodeGroup>
+
+## Security Considerations
+
+<Warning>
+**Important security features**:
+- All accounts are validated against expected PDAs
+- Token account ownership is verified
+- Mint addresses are checked against escrow state
+- PDAs ensure only the program can sign for token transfers
+</Warning>
+
+### Key Validations
+
+1. **PDA Verification**: All escrow accounts must match the derived PDA
+2. **Token Account Validation**: Checks that token accounts have the correct owner and mint
+3. **Signer Requirements**: Maker must sign for create/cancel, taker must sign for take
+4. **State Consistency**: Escrow state is validated before any token transfers
+
+## Integration Example
+
+<Steps>
+  <Step title="Generate Escrow PDA">
+    ```typescript
+    const [escrowPDA, bump] = PublicKey.findProgramAddressSync(
+      [Buffer.from("escrow"), maker.publicKey.toBuffer()],
+      programId
+    );
+    ```
+  </Step>
+  
+  <Step title="Create Escrow Instruction">
+    ```typescript
+    const makeIx = {
+      programId: PROGRAM_ID,
+      keys: [
+        { pubkey: maker.publicKey, isSigner: true, isWritable: true },
+        { pubkey: mintA, isSigner: false, isWritable: false },
+        { pubkey: mintB, isSigner: false, isWritable: false },
+        { pubkey: escrowPDA, isSigner: false, isWritable: true },
+        { pubkey: makerAtaA, isSigner: false, isWritable: true },
+        { pubkey: vaultAta, isSigner: false, isWritable: true },
+        { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+        { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+        { pubkey: ASSOCIATED_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      ],
+      data: Buffer.concat([
+        Buffer.from([0]), // discriminator
+        Buffer.from([bump]),
+        Buffer.from(amountToReceive.toArrayLike(Buffer, 'le', 8)),
+        Buffer.from(amountToGive.toArrayLike(Buffer, 'le', 8)),
+      ]),
+    };
+    ```
+  </Step>
+  
+  <Step title="Send Transaction">
+    ```typescript
+    const tx = new Transaction().add(makeIx);
+    const signature = await sendAndConfirmTransaction(connection, tx, [maker]);
+    ```
+  </Step>
+</Steps>
+
+## Source Code
+
+<Card title="GitHub Repository" icon="github" href="https://github.com/your-org/Escrow-Pinocchio">
+  View the complete source code and contribute to the project
+</Card>
+
+## Performance Benefits
+
+Pinocchio framework provides significant performance improvements:
+
+- **Zero-copy deserialization**: Direct memory access without copying
+- **Smaller compiled size**: Optimized binary reduces deployment costs
+- **Lower compute units**: More efficient instruction execution
+- **No allocator**: `#![no_std]` compatible for minimal runtime
+
+<Info>
+The Pinocchio framework is designed for maximum performance on Solana, making it ideal for high-frequency operations like token swaps.
+</Info>

@@ -1,0 +1,623 @@
+---
+title: Deployment
+description: Deploy Solana programs to localnet, devnet, and mainnet
+icon: rocket
+---
+
+This guide covers deploying Solana programs across different networks, managing program IDs, and configuring deployment settings using real examples from the portfolio projects.
+
+## Program ID Declaration
+
+Every Solana program has a unique address (Program ID) that identifies it on-chain. This ID must be declared in your code.
+
+### Using `declare_id!` Macro
+
+The `declare_id!` macro creates a constant `ID` that can be used throughout your program:
+
+<CodeGroup>
+
+```rust Pinocchio Programs
+use pinocchio::address::declare_id;
+
+declare_id!("4ibrEMW5F6hKnkW4jVedswYv6H6VtwPN6ar6dvXDN1mT");
+
+pub fn process_instruction(
+    program_id: &Address,
+    accounts: &[AccountView],
+    instruction_data: &[u8],
+) -> ProgramResult {
+    assert_eq!(program_id, &ID);
+    // ... rest of processing
+}
+```
+
+```rust Anchor Programs
+use anchor_lang::prelude::*;
+
+declare_id!("DvdmHN2XpPSzSNE8y3ieb13Emr6irm6gmHjEDe3mbe4g");
+
+#[program]
+pub mod tuktuk_gpt_oracle {
+    use super::*;
+    // ... program instructions
+}
+```
+
+</CodeGroup>
+
+<Note>
+  - Escrow-Pinocchio: `4ibrEMW5F6hKnkW4jVedswYv6H6VtwPN6ar6dvXDN1mT` (src/lib.rs:14)
+  - pinocchio-fundraiser: `Ee7GRKhLxqXGPZ9YtR88us4Ni5sHYMFsejFYaresHQDM` (src/lib.rs:17)
+  - tuktuk_gpt_oracle: `DvdmHN2XpPSzSNE8y3ieb13Emr6irm6gmHjEDe3mbe4g` (lib.rs:7)
+</Note>
+
+<Warning>
+  The program ID in your code **must match** the program ID in your keypair file. Mismatched IDs will cause deployment to fail.
+</Warning>
+
+## Anchor Configuration
+
+Anchor programs use `Anchor.toml` to configure deployment settings across different networks.
+
+### Anchor.toml Structure
+
+```toml
+[toolchain]
+package_manager = "yarn"
+
+[features]
+resolution = true
+skip-lint = false
+
+[programs.localnet]
+tuktuk_gpt_oracle = "DvdmHN2XpPSzSNE8y3ieb13Emr6irm6gmHjEDe3mbe4g"
+
+[registry]
+url = "https://api.apr.dev"
+
+[provider]
+cluster = "devnet"
+wallet = "~/.config/solana/id.json"
+
+[scripts]
+test = "yarn run ts-mocha -p ./tsconfig.json -t 1000000 tests/**/*.ts"
+```
+
+<Note>From tuktuk_gpt_oracle/Anchor.toml</Note>
+
+### Configuration Sections
+
+<Accordion title="[toolchain]">
+  Defines the JavaScript/TypeScript package manager:
+  
+  ```toml
+  [toolchain]
+  package_manager = "yarn"  # or "npm" or "pnpm"
+  ```
+</Accordion>
+
+<Accordion title="[features]">
+  Controls build and validation features:
+  
+  ```toml
+  [features]
+  resolution = true      # Enable dependency resolution
+  skip-lint = false      # Run linting on build
+  ```
+</Accordion>
+
+<Accordion title="[programs.NETWORK]">
+  Specifies program IDs for each network:
+  
+  ```toml
+  [programs.localnet]
+  my_program = "11111111111111111111111111111111"
+  
+  [programs.devnet]
+  my_program = "22222222222222222222222222222222"
+  
+  [programs.mainnet]
+  my_program = "33333333333333333333333333333333"
+  ```
+  
+  Use different program IDs for each network environment.
+</Accordion>
+
+<Accordion title="[registry]">
+  Points to the Anchor program registry:
+  
+  ```toml
+  [registry]
+  url = "https://api.apr.dev"
+  ```
+  
+  Used for publishing and discovering Anchor programs.
+</Accordion>
+
+<Accordion title="[provider]">
+  Default RPC connection settings:
+  
+  ```toml
+  [provider]
+  cluster = "devnet"                        # or "localnet", "mainnet-beta"
+  wallet = "~/.config/solana/id.json"      # Path to wallet keypair
+  ```
+  
+  <Warning>
+    Never commit your actual wallet keypair to version control!
+  </Warning>
+</Accordion>
+
+<Accordion title="[scripts]">
+  Custom commands for testing and deployment:
+  
+  ```toml
+  [scripts]
+  test = "yarn run ts-mocha -p ./tsconfig.json -t 1000000 tests/**/*.ts"
+  deploy = "anchor deploy"
+  ```
+</Accordion>
+
+## Deployment Workflows
+
+### Localnet Deployment
+
+Deploy to a local test validator for rapid development:
+
+<Steps>
+  <Step title="Start local validator">
+    ```bash
+    solana-test-validator
+    ```
+    
+    The validator runs on `http://localhost:8899` by default.
+  </Step>
+  
+  <Step title="Configure Solana CLI">
+    ```bash
+    solana config set --url localhost
+    ```
+  </Step>
+  
+  <Step title="Build and deploy">
+    <CodeGroup>
+    
+    ```bash Anchor
+    anchor build
+    anchor deploy
+    ```
+    
+    ```bash Native Solana
+    cargo build-sbf
+    solana program deploy target/deploy/my_program.so
+    ```
+    
+    </CodeGroup>
+  </Step>
+</Steps>
+
+<Tip>
+  Localnet is perfect for:
+  - Quick iteration during development
+  - Testing without using devnet SOL
+  - Debugging with full validator logs
+</Tip>
+
+### Devnet Deployment
+
+Deploy to devnet for testing in a public environment:
+
+<Steps>
+  <Step title="Configure for devnet">
+    ```bash
+    solana config set --url devnet
+    ```
+    
+    Update `Anchor.toml` if using Anchor:
+    ```toml
+    [provider]
+    cluster = "devnet"
+    ```
+  </Step>
+  
+  <Step title="Get devnet SOL">
+    ```bash
+    solana airdrop 2
+    ```
+    
+    Or use the [Solana Faucet](https://faucet.solana.com/).
+    
+    <Note>
+      Devnet airdrops are limited. You may need to request multiple times.
+    </Note>
+  </Step>
+  
+  <Step title="Generate program keypair">
+    ```bash
+    solana-keygen new -o target/deploy/my_program-keypair.json
+    ```
+    
+    Get the program ID:
+    ```bash
+    solana-keygen pubkey target/deploy/my_program-keypair.json
+    ```
+  </Step>
+  
+  <Step title="Update program ID">
+    Update `declare_id!` in your code with the new program ID.
+    
+    For Anchor programs, also update `Anchor.toml`:
+    ```toml
+    [programs.devnet]
+    my_program = "<NEW_PROGRAM_ID>"
+    ```
+  </Step>
+  
+  <Step title="Build and deploy">
+    <CodeGroup>
+    
+    ```bash Anchor
+    anchor build
+    anchor deploy --provider.cluster devnet
+    ```
+    
+    ```bash Native Solana
+    cargo build-sbf
+    solana program deploy \
+      --program-id target/deploy/my_program-keypair.json \
+      target/deploy/my_program.so
+    ```
+    
+    </CodeGroup>
+  </Step>
+</Steps>
+
+<Tip>
+  **Save your program keypair**: The keypair in `target/deploy/` controls program upgrades. Back it up securely!
+</Tip>
+
+### Mainnet Deployment
+
+Deploy to mainnet-beta for production:
+
+<Warning>
+  **Mainnet deployment costs real SOL**. Typical costs:
+  - Small program (~50KB): ~2-3 SOL
+  - Medium program (~100KB): ~4-6 SOL
+  - Large program (~200KB): ~8-12 SOL
+  
+  Always test thoroughly on devnet first!
+</Warning>
+
+<Steps>
+  <Step title="Prepare mainnet wallet">
+    Create a dedicated mainnet deployment wallet:
+    ```bash
+    solana-keygen new -o ~/.config/solana/mainnet-wallet.json
+    ```
+    
+    Fund it with sufficient SOL for deployment.
+  </Step>
+  
+  <Step title="Configure for mainnet">
+    ```bash
+    solana config set --url mainnet-beta
+    solana config set --keypair ~/.config/solana/mainnet-wallet.json
+    ```
+  </Step>
+  
+  <Step title="Final testing">
+    - Run full test suite
+    - Test on devnet one last time
+    - Review all security considerations
+    - Audit code if handling significant value
+  </Step>
+  
+  <Step title="Deploy to mainnet">
+    <CodeGroup>
+    
+    ```bash Anchor
+    anchor build --verifiable
+    anchor deploy --provider.cluster mainnet
+    ```
+    
+    ```bash Native Solana
+    cargo build-sbf --release
+    solana program deploy \
+      --program-id target/deploy/my_program-keypair.json \
+      target/deploy/my_program.so \
+      --with-compute-unit-price 1000
+    ```
+    
+    </CodeGroup>
+  </Step>
+  
+  <Step title="Verify deployment">
+    ```bash
+    solana program show <PROGRAM_ID>
+    ```
+    
+    Test with a small transaction before announcing publicly.
+  </Step>
+</Steps>
+
+<Tip>
+  Use `--with-compute-unit-price` to set priority fees during high network congestion.
+</Tip>
+
+## Program Management
+
+### Checking Program Info
+
+```bash
+# View program details
+solana program show <PROGRAM_ID>
+
+# Check program size
+ls -lh target/deploy/my_program.so
+
+# View program account data
+solana account <PROGRAM_ID>
+```
+
+### Upgrading Programs
+
+Solana programs are upgradeable if you retain the upgrade authority:
+
+```bash
+# Deploy an upgrade
+solana program deploy \
+  --program-id target/deploy/my_program-keypair.json \
+  target/deploy/my_program.so
+
+# Set a new upgrade authority
+solana program set-upgrade-authority <PROGRAM_ID> \
+  --new-upgrade-authority <NEW_AUTHORITY_PUBKEY>
+
+# Make program immutable (cannot be upgraded)
+solana program set-upgrade-authority <PROGRAM_ID> \
+  --final
+```
+
+<Warning>
+  Setting upgrade authority to `--final` makes your program **permanently immutable**. This action cannot be reversed!
+</Warning>
+
+### Closing Programs
+
+Recover rent from unused programs:
+
+```bash
+# Close a program and reclaim SOL
+solana program close <PROGRAM_ID> \
+  --recipient <WALLET_ADDRESS>
+```
+
+<Warning>
+  Closing a program deletes it from the blockchain. All accounts using this program will fail. Only close programs that are no longer in use.
+</Warning>
+
+## Network Configuration
+
+### RPC Endpoints
+
+<CodeGroup>
+
+```bash Localnet
+solana config set --url localhost
+# or
+solana config set --url http://127.0.0.1:8899
+```
+
+```bash Devnet
+solana config set --url devnet
+# or
+solana config set --url https://api.devnet.solana.com
+```
+
+```bash Mainnet
+solana config set --url mainnet-beta
+# or
+solana config set --url https://api.mainnet-beta.solana.com
+```
+
+</CodeGroup>
+
+### Custom RPC Providers
+
+For better performance and reliability, consider using dedicated RPC providers:
+
+```bash
+# Helius
+solana config set --url https://mainnet.helius-rpc.com/?api-key=<KEY>
+
+# QuickNode
+solana config set --url https://YOUR_ENDPOINT.quiknode.pro/<KEY>/
+
+# Triton
+solana config set --url https://YOUR_ENDPOINT.rpcpool.com/<KEY>
+```
+
+## Building Programs
+
+### Anchor Build
+
+```bash
+# Standard build
+anchor build
+
+# Verifiable build (for mainnet)
+anchor build --verifiable
+
+# Build for specific program
+anchor build -p my_program
+```
+
+### Native Solana Build
+
+```bash
+# Build BPF program
+cargo build-sbf
+
+# Build in release mode (smaller, optimized)
+cargo build-sbf --release
+
+# Specify custom BPF SDK
+cargo build-sbf --bpf-sdk /path/to/sdk
+```
+
+### Build Optimization
+
+<Accordion title="Reducing Program Size">
+  Smaller programs cost less to deploy and are more efficient:
+  
+  ```toml
+  # Cargo.toml
+  [profile.release]
+  opt-level = "z"        # Optimize for size
+  lto = "fat"            # Link-time optimization
+  codegen-units = 1      # Better optimization
+  strip = true           # Remove debug symbols
+  ```
+</Accordion>
+
+<Accordion title="No-std Programs">
+  For Pinocchio programs, use `#![no_std]` to minimize size:
+  
+  ```rust
+  #![no_std]
+  use pinocchio::{no_allocator, nostd_panic_handler};
+  
+  no_allocator!();
+  nostd_panic_handler!();
+  ```
+  
+  From pinocchio-fundraiser/src/lib.rs:2-3, 15-16
+</Accordion>
+
+## PDA Management in Deployment
+
+### PDA Derivation Consistency
+
+Ensure PDAs are derived consistently between tests and production:
+
+<CodeGroup>
+
+```rust Program Code
+let (fundraiser_pda, bump) = Address::find_program_address(
+    &[b"fundraiser".as_ref(), maker.as_ref()],
+    &crate::ID,
+);
+```
+
+```typescript Client Code
+const [fundraiserPda, bump] = PublicKey.findProgramAddressSync(
+  [Buffer.from("fundraiser"), maker.toBuffer()],
+  programId
+);
+```
+
+```rust Test Code
+pub fn fundraiser_pda(maker: &Address, program_id: &Address) -> (Address, u8) {
+    Address::find_program_address(
+        &[b"fundraiser".as_ref(), maker.as_ref()],
+        program_id
+    )
+}
+```
+
+</CodeGroup>
+
+<Warning>
+  PDA seeds must be **exactly the same** across all code. Changing the program ID or seed format will create different addresses!
+</Warning>
+
+## Troubleshooting
+
+<Accordion title="Program ID Mismatch">
+  **Error**: `Program ... is not deployed`
+  
+  **Solution**: Ensure your `declare_id!` matches the keypair:
+  
+  ```bash
+  # Get program ID from keypair
+  solana-keygen pubkey target/deploy/my_program-keypair.json
+  
+  # Update lib.rs
+  declare_id!("<PROGRAM_ID_FROM_ABOVE>");
+  ```
+</Accordion>
+
+<Accordion title="Insufficient Funds">
+  **Error**: `insufficient funds`
+  
+  **Solution**: Check wallet balance and airdrop if on devnet:
+  
+  ```bash
+  solana balance
+  solana airdrop 2  # devnet only
+  ```
+</Accordion>
+
+<Accordion title="Program Already Exists">
+  **Error**: `Program account already exists`
+  
+  **Solution**: Either deploy as an upgrade, or generate a new program keypair:
+  
+  ```bash
+  # Upgrade existing
+  solana program deploy target/deploy/my_program.so
+  
+  # Or create new program
+  solana-keygen new -o target/deploy/my_program-keypair.json --force
+  ```
+</Accordion>
+
+<Accordion title="Transaction Too Large">
+  **Error**: `Transaction too large`
+  
+  **Solution**: Your program is too big. Optimize:
+  - Use `cargo build-sbf --release`
+  - Enable LTO in `Cargo.toml`
+  - Consider splitting into multiple programs
+  - Remove unused dependencies
+</Accordion>
+
+## Deployment Checklist
+
+<Steps>
+  <Step title="Pre-deployment">
+    - [ ] All tests passing
+    - [ ] Code reviewed and audited (if handling value)
+    - [ ] Program ID declared correctly
+    - [ ] Anchor.toml configured for target network
+    - [ ] Sufficient SOL in deployment wallet
+  </Step>
+  
+  <Step title="Build">
+    - [ ] Built with `--release` flag
+    - [ ] Program size optimized
+    - [ ] Verifiable build (for mainnet)
+  </Step>
+  
+  <Step title="Deploy">
+    - [ ] Connected to correct network
+    - [ ] Program keypair backed up securely
+    - [ ] Deployment transaction confirmed
+    - [ ] Program info verified with `solana program show`
+  </Step>
+  
+  <Step title="Post-deployment">
+    - [ ] Test with small transactions
+    - [ ] Verify all instructions work
+    - [ ] Document program ID and network
+    - [ ] Consider upgrade authority management
+  </Step>
+</Steps>
+
+## Related Resources
+
+- [Testing Guide](/resources/testing) - Test before deploying
+- [Best Practices](/resources/best-practices) - Security and optimization
+- [Solana Program Deployment](https://docs.solana.com/cli/deploy-a-program)
+- [Anchor Deployment](https://book.anchor-lang.com/anchor_in_depth/deployment.html)

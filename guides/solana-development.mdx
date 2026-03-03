@@ -1,0 +1,1056 @@
+---
+title: 'Solana Development Guide'
+description: 'Core Solana concepts: accounts, PDAs, instructions, and cross-program invocations'
+icon: 'wind'
+---
+
+## Overview
+
+Solana is a high-performance blockchain that uses a unique account model and parallel transaction processing. This guide covers fundamental concepts that apply regardless of which framework (Anchor or Pinocchio) you use.
+
+<Info>
+Examples drawn from real Turbin3 Q1 2026 Accelerator projects:
+- **Escrow-Pinocchio**: Token exchange using PDAs
+- **pinocchio-fundraiser**: Crowdfunding with time-based logic
+- **tuktuk_gpt_oracle**: AI agent with cross-program calls
+</Info>
+
+## The Solana Account Model
+
+### What is an Account?
+
+In Solana, everything is an account. Accounts store:
+- SOL balance (lamports)
+- Data (arbitrary bytes)
+- Owner (program that can modify the data)
+- Executable flag (whether it's a program)
+
+<Tabs>
+  <Tab title="Concept">
+    ```
+    Account {
+      lamports: 5000000,        // SOL balance in lamports
+      data: [1, 2, 3, ...],     // Account data
+      owner: TokenProgram,       // Who can modify this
+      executable: false,         // Is this a program?
+      rent_epoch: 361           // Rent accounting
+    }
+    ```
+  </Tab>
+
+  <Tab title="Pinocchio">
+    ```rust
+    use pinocchio::AccountView;
+
+    let lamports = account.lamports();
+    let owner = unsafe { account.owner() };
+    let data = account.try_borrow()?;
+    let address = account.address();
+    let is_signer = account.is_signer();
+    ```
+  </Tab>
+
+  <Tab title="Anchor">
+    ```rust
+    use anchor_lang::prelude::*;
+
+    #[derive(Accounts)]
+    pub struct MyInstruction<'info> {
+        #[account(mut)]
+        pub account: Account<'info, MyData>,
+    }
+    ```
+  </Tab>
+</Tabs>
+
+### Account Types
+
+<CardGroup cols={2}>
+  <Card title="System Accounts" icon="user">
+    Owned by System Program, store SOL balance only
+  </Card>
+  <Card title="Program Accounts" icon="code">
+    Executable accounts containing program bytecode
+  </Card>
+  <Card title="Data Accounts" icon="database">
+    Store program state, owned by your program
+  </Card>
+  <Card title="Token Accounts" icon="coins">
+    Store token balances, owned by Token Program
+  </Card>
+</CardGroup>
+
+### Defining Account State
+
+<Tabs>
+  <Tab title="Pinocchio">
+    ```rust state/escrow.rs
+    use pinocchio::{error::ProgramError, AccountView};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct Escrow {
+        maker: [u8; 32],
+        mint_a: [u8; 32],
+        mint_b: [u8; 32],
+        amount_to_receive: [u8; 8],
+        amount_to_give: [u8; 8],
+        pub bump: u8,
+    }
+
+    impl Escrow {
+        pub const LEN: usize = 32 + 32 + 32 + 8 + 8 + 1;
+
+        pub fn from_account_info(account_info: &AccountView) -> Result<&mut Self, ProgramError> {
+            let mut data = account_info.try_borrow_mut()?;
+            if data.len() != Escrow::LEN {
+                return Err(ProgramError::InvalidAccountData);
+            }
+            Ok(unsafe { &mut *(data.as_mut_ptr() as *mut Self) })
+        }
+
+        pub fn maker(&self) -> pinocchio::Address {
+            pinocchio::Address::from(self.maker)
+        }
+
+        pub fn set_maker(&mut self, maker: &pinocchio::Address) {
+            self.maker.copy_from_slice(maker.as_ref());
+        }
+
+        pub fn amount_to_receive(&self) -> u64 {
+            u64::from_le_bytes(self.amount_to_receive)
+        }
+    }
+    ```
+
+    <Info>
+    From **Escrow-Pinocchio** (Escrow-Pinocchio/src/state/escrow.rs:1-70)
+    </Info>
+  </Tab>
+
+  <Tab title="Anchor">
+    ```rust state.rs
+    use anchor_lang::prelude::*;
+
+    #[account]
+    pub struct Agent {
+        pub context: Pubkey,
+    }
+    ```
+
+    <Info>
+    From **tuktuk_gpt_oracle** (tuktuk_gpt_oracle/programs/tuktuk_gpt_oracle/src/state.rs:1-6)
+    </Info>
+  </Tab>
+</Tabs>
+
+<Note>
+- **Pinocchio**: Use `#[repr(C)]` for predictable memory layout, store multi-byte values as byte arrays
+- **Anchor**: Automatic serialization/deserialization with 8-byte discriminator
+- Always calculate exact account size to minimize rent costs
+</Note>
+
+## Program Derived Addresses (PDAs)
+
+### What are PDAs?
+
+PDAs are deterministic addresses derived from seeds and a program ID. They:
+- Have no private key (cannot sign transactions directly)
+- Can only be signed by the program that derived them
+- Provide deterministic account addressing
+- Enable programs to "own" accounts
+
+<Steps>
+  <Step title="Understand PDA Derivation">
+    PDAs are found by hashing seeds with a program ID and finding a point off the Ed25519 curve:
+
+    ```
+    hash(seeds + program_id + bump) → PDA (off-curve)
+    ```
+
+    The bump seed (0-255) is decremented until an off-curve address is found.
+  </Step>
+
+  <Step title="Choose Seeds">
+    Seeds identify the account purpose and ownership:
+
+    ```rust
+    // Escrow account per maker
+    seeds = [b"escrow", maker.key().as_ref()]
+
+    // Contributor record per fundraiser and user
+    seeds = [b"contributor", fundraiser.key().as_ref(), user.key().as_ref()]
+
+    // Global singleton
+    seeds = [b"agent"]
+    ```
+  </Step>
+
+  <Step title="Derive the Address">
+    <Tabs>
+      <Tab title="Pinocchio">
+        ```rust
+        use pinocchio_pubkey::derive_address;
+
+        let bump = data[0];
+        let seed = [b"escrow".as_ref(), maker.address().as_ref(), &[bump]];
+
+        let escrow_pda = derive_address(&seed, None, &crate::ID.to_bytes());
+        assert_eq!(escrow_pda, *escrow_account.address().as_array());
+        ```
+
+        <Info>
+        From **Escrow-Pinocchio** (Escrow-Pinocchio/src/instructions/make.rs:29-34)
+        </Info>
+      </Tab>
+
+      <Tab title="Anchor">
+        ```rust
+        #[derive(Accounts)]
+        pub struct Initialize<'info> {
+            #[account(
+                init,
+                payer = payer,
+                space = 8 + 32,
+                seeds = [b"agent"],
+                bump
+            )]
+            pub agent: Account<'info, Agent>,
+        }
+        ```
+
+        <Info>
+        From **tuktuk_gpt_oracle** (tuktuk_gpt_oracle/programs/tuktuk_gpt_oracle/src/instructions/solanagpt.rs:10-16)
+        </Info>
+      </Tab>
+
+      <Tab title="TypeScript Client">
+        ```typescript
+        const [pda, bump] = PublicKey.findProgramAddressSync(
+          [Buffer.from("escrow"), maker.toBuffer()],
+          programId
+        );
+        ```
+      </Tab>
+    </Tabs>
+  </Step>
+</Steps>
+
+### Creating PDA Accounts
+
+Programs create PDA-owned accounts through CPI to the System Program:
+
+<Tabs>
+  <Tab title="Pinocchio">
+    ```rust instructions/initialize.rs
+    use pinocchio::{
+        cpi::{Seed, Signer},
+        sysvars::{Sysvar, rent::Rent},
+    };
+    use pinocchio_system::instructions::CreateAccount;
+
+    let bump = [bump];
+    let seed = [
+        Seed::from(b"fundraiser"),
+        Seed::from(maker.address().as_array()),
+        Seed::from(&bump),
+    ];
+    let seeds = Signer::from(&seed);
+
+    unsafe {
+        if fundraiser.owner() != &crate::ID {
+            CreateAccount {
+                from: maker,
+                to: fundraiser,
+                lamports: Rent::get()?.try_minimum_balance(Fundraiser::LEN)?,
+                space: Fundraiser::LEN as u64,
+                owner: &crate::ID,
+            }
+            .invoke_signed(&[seeds])?;
+
+            // Initialize account data
+            let fundraiser_state = Fundraiser::from_account_info(fundraiser)?;
+            fundraiser_state.maker = *maker.address().as_array();
+            fundraiser_state.amount_to_raise = amount_to_raise;
+        }
+    }
+    ```
+
+    <Info>
+    From **pinocchio-fundraiser** (pinocchio-fundraiser/src/instructions/initialize.rs:40-74)
+    </Info>
+  </Tab>
+
+  <Tab title="Anchor">
+    ```rust
+    #[derive(Accounts)]
+    pub struct Initialize<'info> {
+        #[account(
+            init,
+            payer = payer,
+            space = 8 + 32,
+            seeds = [b"agent"],
+            bump
+        )]
+        pub agent: Account<'info, Agent>,
+        pub system_program: Program<'info, System>,
+    }
+    ```
+
+    Anchor automatically handles the CreateAccount CPI.
+  </Tab>
+</Tabs>
+
+<Warning>
+- Always verify provided PDA matches derived PDA
+- Store bump seed in account data for future use
+- Calculate minimum rent-exempt lamports correctly
+</Warning>
+
+### PDA Signing
+
+PDAs can "sign" transactions through their deriving program:
+
+<Tabs>
+  <Tab title="Pinocchio">
+    ```rust instructions/take.rs
+    use pinocchio::cpi::{Seed, Signer};
+
+    let bump = [bump.to_le()];
+    let seed = [
+        Seed::from(b"escrow"),
+        Seed::from(maker.address().as_array()),
+        Seed::from(&bump),
+    ];
+    let seeds = [Signer::from(&seed)];
+
+    pinocchio_token::instructions::Transfer {
+        from: escrow_ata,
+        to: taker_ata,
+        authority: escrow_account,  // PDA signing
+        amount: amount_to_give,
+    }
+    .invoke_signed(&seeds)?;
+    ```
+
+    <Info>
+    From **Escrow-Pinocchio** (Escrow-Pinocchio/src/instructions/take.rs:68-82)
+    </Info>
+  </Tab>
+
+  <Tab title="Anchor">
+    ```rust
+    queue_task_v0(
+        CpiContext::new_with_signer(
+            self.tuktuk_program.to_account_info(),
+            QueueTaskV0 {
+                queue_authority: self.queue_authority.to_account_info(),
+                // ...
+            },
+            &[&["queue_authority".as_bytes(), &[bumps.queue_authority]]],
+        ),
+        args,
+    )?;
+    ```
+
+    <Info>
+    From **tuktuk_gpt_oracle** (tuktuk_gpt_oracle/programs/tuktuk_gpt_oracle/src/instructions/schedule.rs:76-88)
+    </Info>
+  </Tab>
+</Tabs>
+
+## Instructions
+
+### Instruction Structure
+
+Instructions tell programs what to do. They contain:
+1. **Program ID**: Which program to call
+2. **Accounts**: Which accounts the instruction needs
+3. **Instruction Data**: Parameters for the instruction
+
+### Instruction Routing
+
+<Tabs>
+  <Tab title="Pinocchio">
+    ```rust lib.rs
+    pub fn process_instruction(
+        program_id: &Address,
+        accounts: &[AccountView],
+        instruction_data: &[u8],
+    ) -> ProgramResult {
+        assert_eq!(program_id, &ID);
+
+        let (discriminator, data) = instruction_data
+            .split_first()
+            .ok_or(ProgramError::InvalidInstructionData)?;
+
+        match EscrowInstrctions::try_from(discriminator)? {
+            EscrowInstrctions::Make => instructions::process_make_instruction(accounts, data)?,
+            EscrowInstrctions::Cancel => instructions::process_cancel_instruction(accounts, data)?,
+            EscrowInstrctions::Take => instructions::process_take_instruction(accounts, data)?,
+        }
+        Ok(())
+    }
+    ```
+
+    <Info>
+    From **Escrow-Pinocchio** (Escrow-Pinocchio/src/lib.rs:16-36)
+    </Info>
+  </Tab>
+
+  <Tab title="Anchor">
+    ```rust lib.rs
+    #[program]
+    pub mod tuktuk_gpt_oracle {
+        use super::*;
+
+        pub fn initialize(ctx: Context<Initialize>) -> Result<()> {
+            ctx.accounts.initialize(AGENT_DESC.to_string())
+        }
+
+        pub fn interact_agent(ctx: Context<InteractAgent>, text: String) -> Result<()> {
+            ctx.accounts.interact_agent(text)
+        }
+    }
+    ```
+
+    <Info>
+    From **tuktuk_gpt_oracle** (tuktuk_gpt_oracle/programs/tuktuk_gpt_oracle/src/lib.rs:9-22)
+    </Info>
+  </Tab>
+</Tabs>
+
+### Account Validation
+
+<Tabs>
+  <Tab title="Pinocchio - Manual">
+    ```rust
+    let [maker, taker, mint_a, mint_b, escrow_account, _remaining @ ..] = accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    // Validate signer
+    assert!(maker.is_signer());
+
+    // Validate ownership
+    unsafe {
+        assert!(escrow_account.owner() == &crate::ID, "invalid owner");
+    }
+
+    // Validate token account
+    let maker_ata_state = pinocchio_token::state::TokenAccount::from_account_view(&maker_ata)?;
+    if maker_ata_state.owner() != maker.address() {
+        return Err(ProgramError::IllegalOwner);
+    }
+    if maker_ata_state.mint() != mint_a.address() {
+        return Err(ProgramError::InvalidAccountData);
+    }
+    ```
+
+    <Info>
+    From **Escrow-Pinocchio** (Escrow-Pinocchio/src/instructions/make.rs:13-27)
+    </Info>
+  </Tab>
+
+  <Tab title="Anchor - Automatic">
+    ```rust
+    #[derive(Accounts)]
+    pub struct InteractAgent<'info> {
+        #[account(mut)]
+        pub payer: Signer<'info>,
+        
+        #[account(seeds = [b"agent"], bump)]
+        pub agent: Account<'info, Agent>,
+        
+        #[account(address = agent.context)]
+        pub context_account: Account<'info, ContextAccount>,
+    }
+    ```
+
+    <Info>
+    From **tuktuk_gpt_oracle** (tuktuk_gpt_oracle/programs/tuktuk_gpt_oracle/src/instructions/solanagpt.rs:48-58)
+    </Info>
+  </Tab>
+</Tabs>
+
+<Note>
+**Critical Validations**:
+- Signer: Is this account authorized?
+- Owner: Does the right program own this account?
+- PDA: Does the derived address match?
+- Token Account: Right mint, right owner?
+</Note>
+
+## Cross-Program Invocations (CPIs)
+
+### What are CPIs?
+
+Cross-Program Invocations let programs call other programs. Common uses:
+- Transfer tokens (Token Program)
+- Create accounts (System Program)
+- Interact with oracles or protocols
+
+### CPI Pattern
+
+<Steps>
+  <Step title="Prepare Accounts">
+    Collect all accounts needed by the target program.
+  </Step>
+
+  <Step title="Create Instruction">
+    Build the instruction with program ID, accounts, and data.
+  </Step>
+
+  <Step title="Invoke">
+    Call `invoke()` for regular CPIs or `invoke_signed()` when PDAs need to sign.
+  </Step>
+</Steps>
+
+### Token Transfer CPI
+
+<Tabs>
+  <Tab title="Pinocchio">
+    ```rust
+    use pinocchio_token::instructions::Transfer;
+
+    // Regular transfer (user signing)
+    pinocchio_token::instructions::Transfer {
+        from: maker_ata,
+        to: escrow_ata,
+        authority: maker,
+        amount: amount_to_give,
+    }
+    .invoke()?;
+    ```
+
+    <Info>
+    From **Escrow-Pinocchio** (Escrow-Pinocchio/src/instructions/make.rs:83-89)
+    </Info>
+  </Tab>
+
+  <Tab title="Anchor">
+    ```rust
+    use anchor_spl::token::{self, Transfer};
+
+    let cpi_accounts = Transfer {
+        from: ctx.accounts.from.to_account_info(),
+        to: ctx.accounts.to.to_account_info(),
+        authority: ctx.accounts.authority.to_account_info(),
+    };
+    let cpi_program = ctx.accounts.token_program.to_account_info();
+    let cpi_ctx = CpiContext::new(cpi_program, cpi_accounts);
+    token::transfer(cpi_ctx, amount)?;
+    ```
+  </Tab>
+</Tabs>
+
+### CPI with PDA Signer
+
+<Tabs>
+  <Tab title="Pinocchio">
+    ```rust instructions/take.rs
+    use pinocchio::cpi::{Seed, Signer};
+
+    let bump = [escrow_bump.to_le()];
+    let seed = [
+        Seed::from(b"escrow"),
+        Seed::from(maker.address().as_array()),
+        Seed::from(&bump),
+    ];
+    let seeds = [Signer::from(&seed)];
+
+    pinocchio_token::instructions::Transfer {
+        from: escrow_ata,
+        to: taker_ata,
+        authority: escrow_account,  // PDA must sign
+        amount: amount_to_give,
+    }
+    .invoke_signed(&seeds)?;
+
+    pinocchio_token::instructions::CloseAccount {
+        account: escrow_ata,
+        destination: maker,
+        authority: escrow_account,  // PDA signs again
+    }
+    .invoke_signed(&seeds)?;
+    ```
+
+    <Info>
+    From **Escrow-Pinocchio** (Escrow-Pinocchio/src/instructions/take.rs:68-96)
+    </Info>
+  </Tab>
+
+  <Tab title="Anchor">
+    ```rust
+    let cpi_accounts = Transfer {
+        from: ctx.accounts.from.to_account_info(),
+        to: ctx.accounts.to.to_account_info(),
+        authority: ctx.accounts.pda.to_account_info(),
+    };
+    let cpi_program = ctx.accounts.token_program.to_account_info();
+    let seeds = &[
+        b"escrow",
+        ctx.accounts.maker.key().as_ref(),
+        &[ctx.bumps.pda],
+    ];
+    let signer = &[&seeds[..]];
+    let cpi_ctx = CpiContext::new_with_signer(cpi_program, cpi_accounts, signer);
+    token::transfer(cpi_ctx, amount)?;
+    ```
+  </Tab>
+</Tabs>
+
+<Warning>
+When using PDA signing:
+- Seeds must exactly match the original derivation
+- Format: `&[&[seed1, seed2, &[bump]]]`
+- Missing or incorrect seeds will cause the transaction to fail
+</Warning>
+
+### CPI to Custom Programs
+
+<Tabs>
+  <Tab title="Anchor to Anchor">
+    ```rust instructions/solanagpt.rs
+    impl<'info> Initialize<'info> {
+        pub fn initialize(&mut self, agent_desc: String) -> Result<()> {
+            let cpi_program = self.oracle_program.to_account_info();
+            let cpi_accounts = solana_gpt_oracle::cpi::accounts::CreateLlmContext {
+                payer: self.payer.to_account_info(),
+                counter: self.counter.to_account_info(),
+                context_account: self.llm_context.to_account_info(),
+                system_program: self.system_program.to_account_info(),
+            };
+            let cpi_ctx = CpiContext::new(cpi_program, cpi_accounts);
+            solana_gpt_oracle::cpi::create_llm_context(cpi_ctx, agent_desc)?;
+            Ok(())
+        }
+    }
+    ```
+
+    <Info>
+    From **tuktuk_gpt_oracle** (tuktuk_gpt_oracle/programs/tuktuk_gpt_oracle/src/instructions/solanagpt.rs:28-45)
+    </Info>
+  </Tab>
+
+  <Tab title="Building Instructions">
+    ```rust instructions/schedule.rs
+    use anchor_lang::solana_program::instruction::Instruction;
+
+    // Build instruction for scheduling
+    let instruction = Instruction {
+        program_id: crate::ID,
+        accounts: crate::__cpi_client_accounts_interact_agent::InteractAgent {
+            payer: self.user.to_account_info(),
+            interaction: self.interaction.to_account_info(),
+            agent: self.agent.to_account_info(),
+            context_account: self.context_account.to_account_info(),
+            oracle_program: self.oracle_program.to_account_info(),
+            system_program: self.system_program.to_account_info(),
+        }
+        .to_account_metas(None)
+        .to_vec(),
+        data: crate::instruction::InteractAgent { text }.data(),
+    };
+    ```
+
+    <Info>
+    From **tuktuk_gpt_oracle** (tuktuk_gpt_oracle/programs/tuktuk_gpt_oracle/src/instructions/schedule.rs:58-71)
+    </Info>
+  </Tab>
+</Tabs>
+
+## Working with SPL Token
+
+### Token Account Structure
+
+SPL Token accounts store:
+- Mint (which token type)
+- Owner (who owns the tokens)
+- Amount (token balance)
+- Delegate, close authority, etc.
+
+### Reading Token Accounts
+
+<Tabs>
+  <Tab title="Pinocchio - Parsed">
+    ```rust
+    use pinocchio_token::state::TokenAccount;
+
+    let token_account = TokenAccount::from_account_view(&account)?;
+    
+    let owner = token_account.owner();
+    let mint = token_account.mint();
+    let amount = token_account.amount();
+    ```
+  </Tab>
+
+  <Tab title="Pinocchio - Manual">
+    ```rust instructions/contribute.rs
+    // Validate vault: mint matches fundraiser, authority is fundraiser PDA
+    let vault_data = vault.try_borrow()?;
+    assert!(vault_data.len() >= 64);
+    assert!(&vault_data[0..32] == &fundraiser_state.mint_to_raise);
+    assert!(&vault_data[32..64] == fundraiser.address().as_array());
+    ```
+
+    <Info>
+    From **pinocchio-fundraiser** (pinocchio-fundraiser/src/instructions/contribute.rs:54-59)
+    </Info>
+  </Tab>
+
+  <Tab title="Anchor">
+    ```rust
+    use anchor_spl::token::TokenAccount;
+
+    #[derive(Accounts)]
+    pub struct Transfer<'info> {
+        #[account(
+            mut,
+            constraint = from.mint == to.mint,
+            constraint = from.owner == authority.key()
+        )]
+        pub from: Account<'info, TokenAccount>,
+        
+        #[account(mut)]
+        pub to: Account<'info, TokenAccount>,
+    }
+    ```
+  </Tab>
+</Tabs>
+
+### Creating Associated Token Accounts
+
+Associated Token Accounts (ATAs) are PDAs owned by the Token Program:
+
+```rust instructions/make.rs
+use pinocchio_associated_token_account::instructions::Create;
+
+pinocchio_associated_token_account::instructions::Create {
+    funding_account: maker,
+    account: escrow_ata,
+    wallet: escrow_account,
+    mint: mint_a,
+    token_program: token_program,
+    system_program: system_program,
+}
+.invoke()?;
+```
+
+<Info>
+From **Escrow-Pinocchio** (Escrow-Pinocchio/src/instructions/make.rs:73-81)
+</Info>
+
+ATA address derivation:
+```
+seeds = [wallet_address, token_program_id, mint_address]
+program_id = associated_token_program_id
+```
+
+## Rent and Account Lifecycle
+
+### Rent Exemption
+
+Accounts must maintain minimum balance to avoid deletion:
+
+```rust
+use pinocchio::sysvars::{Sysvar, rent::Rent};
+
+let lamports = Rent::get()?.try_minimum_balance(account_size)?;
+```
+
+<Info>
+From **Escrow-Pinocchio** (Escrow-Pinocchio/src/instructions/make.rs:52)
+</Info>
+
+<Note>
+Rent exemption is typically ~0.00089 SOL per 100 bytes. Always calculate exact requirements.
+</Note>
+
+### Closing Accounts
+
+Return lamports when closing accounts:
+
+```rust instructions/take.rs
+// Close token account
+pinocchio_token::instructions::CloseAccount {
+    account: escrow_ata,
+    destination: maker,
+    authority: escrow_account,
+}
+.invoke_signed(&seeds)?;
+
+// Return PDA lamports to maker
+maker.set_lamports(escrow_account.lamports() + maker.lamports());
+escrow_account.set_lamports(0);
+```
+
+<Info>
+From **Escrow-Pinocchio** (Escrow-Pinocchio/src/instructions/take.rs:91-100)
+</Info>
+
+## Working with Sysvars
+
+### Clock Sysvar
+
+Access blockchain time:
+
+```rust instructions/contribute.rs
+use pinocchio::sysvars::{Sysvar, clock::Clock};
+
+let current_time = Clock::get()?.unix_timestamp;
+let time_started = i64::from_le_bytes(fundraiser_state.time_started);
+let elapsed_days = ((current_time - time_started) / SECONDS_TO_DAYS) as u8;
+
+assert!(elapsed_days < fundraiser_state.duration, "fundraiser ended");
+```
+
+<Info>
+From **pinocchio-fundraiser** (pinocchio-fundraiser/src/instructions/contribute.rs:72-75)
+</Info>
+
+### Available Sysvars
+
+<CardGroup cols={2}>
+  <Card title="Clock" icon="clock">
+    Slot, epoch, unix timestamp
+  </Card>
+  <Card title="Rent" icon="money-bill">
+    Calculate rent exemption
+  </Card>
+  <Card title="EpochSchedule" icon="calendar">
+    Slots per epoch, epoch info
+  </Card>
+  <Card title="SlotHashes" icon="hashtag">
+    Recent slot hashes for randomness
+  </Card>
+</CardGroup>
+
+## Security Best Practices
+
+<AccordionGroup>
+  <Accordion title="Account Validation">
+    **Always validate**:
+    - Account ownership (right program owns it?)
+    - Signer status (is authority present?)
+    - PDA derivation (matches expected seeds?)
+    - Token account ownership and mint
+
+    ```rust
+    assert!(account.is_signer());
+    assert!(unsafe { account.owner() } == &crate::ID);
+    ```
+  </Accordion>
+
+  <Accordion title="Arithmetic Safety">
+    Check for overflow/underflow:
+
+    ```rust
+    let new_amount = current_amount
+        .checked_add(amount)
+        .ok_or(ProgramError::ArithmeticOverflow)?;
+
+    assert!(amount <= max_per_contributor);
+    ```
+  </Accordion>
+
+  <Accordion title="Initialization Checks">
+    Ensure accounts aren't re-initialized:
+
+    ```rust
+    unsafe {
+        if account.owner() != &crate::ID {
+            // First time initialization
+            CreateAccount { ... }.invoke_signed(&[seeds])?;
+        } else {
+            return Err(ProgramError::AccountAlreadyInitialized);
+        }
+    }
+    ```
+
+    <Info>
+    From **pinocchio-fundraiser** (pinocchio-fundraiser/src/instructions/initialize.rs:49-73)
+    </Info>
+  </Accordion>
+
+  <Accordion title="Time-Based Logic">
+    Use Clock sysvar for time checks:
+
+    ```rust
+    let current_time = Clock::get()?.unix_timestamp;
+    assert!(current_time >= start_time, "not started yet");
+    assert!(current_time < end_time, "already ended");
+    ```
+  </Accordion>
+
+  <Accordion title="Fund Safety">
+    Prevent unauthorized fund movement:
+
+    ```rust
+    // Validate token account owner
+    if token_account.owner() != expected_owner.address() {
+        return Err(ProgramError::IllegalOwner);
+    }
+
+    // Validate authority can sign
+    assert!(authority.is_signer());
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Common Patterns
+
+### Escrow Pattern
+
+Hold assets in PDA until conditions met:
+
+```rust
+// Make: Lock tokens in escrow PDA
+1. Create escrow PDA
+2. Create escrow token account (ATA owned by PDA)
+3. Transfer tokens from maker to escrow
+
+// Take: Exchange when conditions met
+1. Verify escrow state
+2. Transfer tokens from escrow to taker (PDA signing)
+3. Transfer payment from taker to maker
+4. Close escrow accounts
+```
+
+<Info>
+See **Escrow-Pinocchio** for full implementation
+</Info>
+
+### Crowdfunding Pattern
+
+Accept contributions with limits and deadlines:
+
+```rust
+// Initialize: Set up campaign
+1. Create fundraiser PDA with goal, duration
+2. Track mint, amounts, timestamps
+
+// Contribute: Accept funds
+1. Validate campaign still active (time check)
+2. Validate contribution within limits
+3. Create/update contributor PDA
+4. Transfer tokens to vault
+5. Update campaign totals
+
+// Check/Refund: Resolve campaign
+1. Check if goal met or time expired
+2. Allow refunds if failed
+3. Allow withdrawal if succeeded
+```
+
+<Info>
+See **pinocchio-fundraiser** for full implementation
+</Info>
+
+### Oracle Integration Pattern
+
+Query off-chain data or AI:
+
+```rust
+// Initialize: Set up oracle context
+1. Create agent PDA
+2. CPI to oracle to create context
+
+// Interact: Send request
+1. CPI to oracle with query
+2. Specify callback instruction discriminator
+
+// Callback: Handle response
+1. Verify caller is oracle program
+2. Process response data
+3. Update state
+```
+
+<Info>
+See **tuktuk_gpt_oracle** for full implementation
+</Info>
+
+## Testing Strategies
+
+<Tabs>
+  <Tab title="Anchor Tests">
+    ```typescript
+    import * as anchor from "@coral-xyz/anchor";
+    import { Program } from "@coral-xyz/anchor";
+
+    describe("program", () => {
+      const provider = anchor.AnchorProvider.env();
+      anchor.setProvider(provider);
+      const program = anchor.workspace.MyProgram as Program<MyProgram>;
+
+      it("Initializes", async () => {
+        const tx = await program.methods
+          .initialize()
+          .accounts({ ... })
+          .rpc();
+        
+        const account = await program.account.myData.fetch(pda);
+        assert.equal(account.value, expectedValue);
+      });
+    });
+    ```
+  </Tab>
+
+  <Tab title="LiteSVM (Rust)">
+    ```rust
+    use litesvm::LiteSVM;
+
+    #[test]
+    fn test_initialize() {
+        let mut svm = LiteSVM::new();
+        
+        // Setup accounts
+        let program_id = Pubkey::new_unique();
+        svm.add_program(program_id, program_bytes);
+        
+        // Build instruction
+        let ix = Instruction { ... };
+        
+        // Send transaction
+        let result = svm.send_transaction(tx);
+        assert!(result.is_ok());
+    }
+    ```
+  </Tab>
+</Tabs>
+
+## Performance Optimization
+
+<CardGroup cols={2}>
+  <Card title="Compute Units" icon="microchip">
+    - Minimize CPI depth
+    - Use no-std when possible
+    - Avoid unnecessary allocations
+    - Batch operations
+  </Card>
+  <Card title="Account Size" icon="floppy-disk">
+    - Pack data efficiently
+    - Use smaller integer types when possible
+    - Consider account reuse
+    - Close unused accounts
+  </Card>
+</CardGroup>
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Pinocchio Framework" icon="feather" href="/guides/pinocchio-framework">
+    Learn lightweight, no-std Solana development
+  </Card>
+  <Card title="Anchor Framework" icon="anchor" href="/guides/anchor-framework">
+    Build faster with high-level abstractions
+  </Card>
+</CardGroup>
+
+## Resources
+
+- [Solana Cookbook](https://solanacookbook.com/)
+- [Solana Documentation](https://docs.solana.com/)
+- [SPL Token Documentation](https://spl.solana.com/token)
+- [Program Examples](https://github.com/solana-developers/program-examples)

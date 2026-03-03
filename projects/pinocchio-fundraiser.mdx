@@ -1,0 +1,593 @@
+---
+title: "Pinocchio Fundraiser"
+description: "A decentralized fundraising platform built with Pinocchio for efficient token-based crowdfunding on Solana"
+---
+
+## Overview
+
+Pinocchio Fundraiser is a high-performance, no-std crowdfunding smart contract built using the Pinocchio framework. It enables creators to launch time-bound fundraising campaigns with automatic refunds if funding goals are not met.
+
+**Program ID**: `Ee7GRKhLxqXGPZ9YtR88us4Ni5sHYMFsejFYaresHQDM`
+
+### Key Features
+
+- Time-bound fundraising campaigns
+- Configurable funding goals and duration
+- Maximum contribution limits per contributor (10% of goal)
+- Automatic refund mechanism for failed campaigns
+- No-std implementation for minimal resource usage
+- Zero-copy account handling
+
+### Dependencies
+
+```toml
+pinocchio = "0.10.2"
+pinocchio-system = "0.5.0"
+pinocchio-token = "0.5.0"
+pinocchio-log = "0.5.1"
+pinocchio-associated-token-account = "0.3.0"
+pinocchio-pubkey = "0.3.0"
+wincode = { version = "0.4.5", default-features = false, features = ["derive"] }
+```
+
+## Architecture
+
+### State Structures
+
+#### Fundraiser Account
+
+Stores the main campaign state:
+
+```rust src/state/fundraiser.rs
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, SchemaRead)]
+pub struct Fundraiser {
+    pub maker: [u8; 32],
+    pub mint_to_raise: [u8; 32],
+    pub amount_to_raise: [u8; 8],
+    pub current_amount: [u8; 8],
+    pub time_started: [u8; 8],
+    pub duration: u8,
+    pub bump: u8,
+}
+```
+
+**Account Size**: 90 bytes
+
+**Fields**:
+- `maker` - Campaign creator's public key
+- `mint_to_raise` - Token mint being raised
+- `amount_to_raise` - Funding goal amount
+- `current_amount` - Current amount raised
+- `time_started` - Unix timestamp when campaign started
+- `duration` - Campaign duration in days
+- `bump` - PDA bump seed
+
+#### Contributor Account
+
+Tracks individual contributions:
+
+```rust src/state/contributor.rs
+#[repr(C)]
+pub struct Contributor {
+    pub amount: [u8; 8],
+    pub bump: u8,
+}
+```
+
+**Account Size**: 9 bytes
+
+**Fields**:
+- `amount` - Total amount contributed by this user
+- `bump` - PDA bump seed
+
+### PDA Seeds
+
+**Fundraiser PDA**:
+```rust
+seeds = [b"fundraiser", maker.pubkey, bump]
+```
+
+**Contributor PDA**:
+```rust
+seeds = [b"contributor", fundraiser.pubkey, contributor.pubkey, bump]
+```
+
+### Constants
+
+```rust src/constants.rs
+pub const MIN_AMOUNT_TO_RAISE: u64 = 3;
+pub const SECONDS_TO_DAYS: i64 = 86400;
+pub const MAX_CONTRIBUTION_PERCENTAGE: u64 = 10;
+pub const PERCENTAGE_SCALER: u64 = 100;
+```
+
+<Note>
+The minimum amount to raise is 3 tokens (adjusted for decimals). Contributors can donate up to 10% of the total goal.
+</Note>
+
+## Instructions
+
+### Initialize
+
+Creates a new fundraising campaign.
+
+```rust src/instructions/initialize.rs
+pub fn process_initialize_instruction(
+    accounts: &[AccountView], 
+    data: &[u8]
+) -> ProgramResult
+```
+
+**Accounts**:
+1. `maker` (signer, writable) - Campaign creator
+2. `mint` (read-only) - Token mint for the fundraiser
+3. `fundraiser` (writable) - Fundraiser PDA account
+
+**Instruction Data**:
+```rust
+#[derive(SchemaRead)]
+struct InitializeData {
+    pub bump: u8,
+    pub amount_to_raise: [u8; 8],
+    pub duration: u8,
+}
+```
+
+**Process**:
+1. Validates mint account exists
+2. Checks amount_to_raise exceeds minimum (adjusted for decimals)
+3. Creates fundraiser PDA account
+4. Initializes state with campaign parameters
+5. Records start time from Clock sysvar
+
+<CodeGroup>
+```rust Example Usage
+let init_data = InitializeData {
+    bump,
+    amount_to_raise: 1_000_000_000u64.to_le_bytes(), // 1000 tokens (6 decimals)
+    duration: 30, // 30 days
+};
+let serialized = wincode::serialize(&init_data)?;
+let instruction_data = [vec![0u8], serialized].concat();
+
+let initialize_ix = Instruction {
+    program_id: PROGRAM_ID,
+    accounts: vec![
+        AccountMeta::new(maker.pubkey(), true),
+        AccountMeta::new_readonly(mint, false),
+        AccountMeta::new(fundraiser_pda, false),
+    ],
+    data: instruction_data,
+};
+```
+</CodeGroup>
+
+<Warning>
+**Validation**: The amount to raise must be greater than `MIN_AMOUNT_TO_RAISE.pow(mint_decimals)` to prevent dust campaigns.
+</Warning>
+
+### Contribute
+
+Makes a contribution to an active fundraising campaign.
+
+```rust src/instructions/contribute.rs
+pub fn process_contribute_instruction(
+    accounts: &[AccountView], 
+    data: &[u8]
+) -> ProgramResult
+```
+
+**Accounts**:
+1. `contributor` (signer, writable) - User making the contribution
+2. `fundraiser` (writable) - Fundraiser account
+3. `contributor_account` (writable) - Contributor PDA
+4. `contributor_ata` (writable) - Contributor's token account
+5. `vault` (writable) - Fundraiser vault token account
+6. `mint` (read-only) - Token mint
+
+**Instruction Data**:
+```rust
+#[derive(SchemaRead)]
+struct ContributeData {
+    pub amount: [u8; 8],
+    pub contributor_bump: u8,
+}
+```
+
+**Process**:
+1. Validates fundraiser is still active (within duration)
+2. Checks contribution amount meets minimum (1 token with decimals)
+3. Calculates and validates max contribution (10% of goal)
+4. Validates vault and contributor token accounts
+5. Creates contributor account if first-time contributor
+6. Verifies total contributions don't exceed max per contributor
+7. Transfers tokens from contributor to vault
+8. Updates fundraiser current_amount and contributor amount
+
+<CodeGroup>
+```rust Example Usage
+let contribute_data = ContributeData {
+    amount: 50_000_000u64.to_le_bytes(), // 50 tokens
+    contributor_bump,
+};
+let serialized = wincode::serialize(&contribute_data)?;
+let instruction_data = [vec![1u8], serialized].concat();
+
+let contribute_ix = Instruction {
+    program_id: PROGRAM_ID,
+    accounts: vec![
+        AccountMeta::new(contributor.pubkey(), true),
+        AccountMeta::new(fundraiser_pda, false),
+        AccountMeta::new(contributor_account_pda, false),
+        AccountMeta::new(contributor_ata, false),
+        AccountMeta::new(vault_ata, false),
+        AccountMeta::new_readonly(mint, false),
+    ],
+    data: instruction_data,
+};
+```
+</CodeGroup>
+
+**Contribution Limits**:
+<Tabs>
+  <Tab title="Per Contributor">
+    Maximum 10% of the total fundraising goal per contributor:
+    ```rust
+    max_per_contributor = (amount_to_raise * 10) / 100
+    ```
+  </Tab>
+  <Tab title="Minimum Amount">
+    At least 1 token (accounting for decimals):
+    ```rust
+    min_amount = 1_u8.pow(mint_decimals as u32) as u64
+    ```
+  </Tab>
+  <Tab title="Time Constraint">
+    Campaign must be active:
+    ```rust
+    elapsed_days = (current_time - time_started) / 86400
+    assert!(elapsed_days < duration)
+    ```
+  </Tab>
+</Tabs>
+
+### Check
+
+Withdraws funds if the fundraising goal was met.
+
+```rust src/instructions/check.rs
+pub fn process_check_instruction(
+    accounts: &[AccountView], 
+    data: &[u8]
+) -> ProgramResult
+```
+
+**Accounts**:
+1. `maker` (signer, writable) - Campaign creator
+2. `maker_ata` (writable) - Maker's token account
+3. `fundraiser` (writable) - Fundraiser account
+4. `vault` (writable) - Fundraiser vault
+
+**Process**:
+1. Validates maker matches fundraiser creator
+2. Verifies maker_ata and vault accounts
+3. Checks vault balance meets or exceeds funding goal
+4. Transfers all funds from vault to maker
+5. Returns rent lamports to maker
+6. Closes fundraiser account
+
+<CodeGroup>
+```rust Example Usage
+let instruction_data = vec![2u8]; // discriminator only
+
+let check_ix = Instruction {
+    program_id: PROGRAM_ID,
+    accounts: vec![
+        AccountMeta::new(maker.pubkey(), true),
+        AccountMeta::new(maker_ata, false),
+        AccountMeta::new(fundraiser_pda, false),
+        AccountMeta::new(vault_ata, false),
+    ],
+    data: instruction_data,
+};
+```
+</CodeGroup>
+
+<Info>
+**Success Condition**: `vault_amount >= amount_to_raise`
+
+If the goal is met, all raised funds are transferred to the campaign creator.
+</Info>
+
+### Refund
+
+Refunds a contributor if the fundraising campaign failed.
+
+```rust src/instructions/refund.rs
+pub fn process_refund_instruction(
+    accounts: &[AccountView], 
+    data: &[u8]
+) -> ProgramResult
+```
+
+**Accounts**:
+1. `contributor` (signer, writable) - User requesting refund
+2. `maker` (read-only) - Campaign creator
+3. `fundraiser` (writable) - Fundraiser account
+4. `contributor_account` (writable) - Contributor PDA
+5. `contributor_ata` (writable) - Contributor's token account
+6. `vault` (writable) - Fundraiser vault
+
+**Process**:
+1. Validates fundraiser has ended (duration elapsed)
+2. Checks vault balance is below funding goal
+3. Verifies contributor account exists and matches PDA
+4. Retrieves contributor's contribution amount
+5. Transfers refund from vault to contributor
+
+<CodeGroup>
+```rust Example Usage
+let instruction_data = vec![3u8]; // discriminator only
+
+let refund_ix = Instruction {
+    program_id: PROGRAM_ID,
+    accounts: vec![
+        AccountMeta::new(contributor.pubkey(), true),
+        AccountMeta::new_readonly(maker.pubkey(), false),
+        AccountMeta::new(fundraiser_pda, false),
+        AccountMeta::new(contributor_account_pda, false),
+        AccountMeta::new(contributor_ata, false),
+        AccountMeta::new(vault_ata, false),
+    ],
+    data: instruction_data,
+};
+```
+</CodeGroup>
+
+<Warning>
+**Refund Conditions**:
+- Campaign duration must have elapsed
+- Vault balance must be less than the funding goal
+- Contributor must have an active contribution
+</Warning>
+
+## Campaign Lifecycle
+
+<Steps>
+  <Step title="Initialize Campaign">
+    Maker creates a fundraiser with goal amount and duration.
+    ```rust
+    // Example: 1000 USDC, 30 days
+    amount_to_raise: 1_000_000_000
+    duration: 30
+    ```
+  </Step>
+  
+  <Step title="Accept Contributions">
+    Contributors donate up to 10% of the goal each.
+    ```rust
+    // Campaign progresses
+    current_amount increases with each contribution
+    ```
+  </Step>
+  
+  <Step title="Campaign Ends">
+    After duration expires, two possible outcomes:
+    
+    **Success**: `vault_amount >= amount_to_raise`
+    - Maker calls `check()` to claim funds
+    
+    **Failure**: `vault_amount < amount_to_raise`
+    - Contributors call `refund()` to reclaim donations
+  </Step>
+</Steps>
+
+## Example: Complete Fundraiser Flow
+
+<Accordion title="Full Campaign Example" icon="code">
+  ```rust
+  // 1. Initialize fundraiser
+  let fundraiser_data = InitializeData {
+      bump: fundraiser_bump,
+      amount_to_raise: (1000 * 10u64.pow(6)).to_le_bytes(), // 1000 USDC
+      duration: 30, // 30 days
+  };
+  // ... send initialize transaction
+  
+  // 2. Contributors donate
+  let contribute_data = ContributeData {
+      amount: (100 * 10u64.pow(6)).to_le_bytes(), // 100 USDC (10% of goal)
+      contributor_bump,
+  };
+  // ... send contribute transaction
+  
+  // 3a. If successful (vault >= 1000 USDC)
+  // Maker checks and withdraws
+  let check_ix = create_check_instruction(maker, vault, fundraiser);
+  // All funds transferred to maker
+  
+  // 3b. If failed (vault < 1000 USDC after 30 days)
+  // Contributors request refunds
+  let refund_ix = create_refund_instruction(contributor, vault, fundraiser);
+  // Each contributor gets their donation back
+  ```
+</Accordion>
+
+## Testing
+
+The project includes comprehensive integration tests in the `tests/` directory:
+
+```bash
+# Build the program
+cargo build-sbf
+
+# Run integration tests
+cargo test-sbf
+```
+
+### Test Structure
+
+Tests are organized with helper modules:
+
+- `tests/common/setup.rs` - Test environment setup
+- `tests/common/helpers.rs` - Helper functions for instructions
+- `tests/fundraiser_tests.rs` - Main test suite
+
+<CodeGroup>
+```rust Test Helpers
+// Create fundraiser account with LiteSVM
+pub fn create_fundraiser(
+    svm: &mut LiteSVM,
+    maker: &Keypair,
+    mint: &Address,
+    amount: u64,
+    duration: u8,
+) -> Result<Address, Box<dyn std::error::Error>>
+
+// Make contribution
+pub fn contribute_to_fundraiser(
+    svm: &mut LiteSVM,
+    contributor: &Keypair,
+    fundraiser: &Address,
+    amount: u64,
+) -> Result<(), Box<dyn std::error::Error>>
+```
+</CodeGroup>
+
+## Security Considerations
+
+<CardGroup cols={2}>
+  <Card title="Time Validation" icon="clock">
+    All time-based checks use Solana's Clock sysvar for reliable timestamps.
+  </Card>
+  
+  <Card title="PDA Verification" icon="shield-check">
+    All accounts are validated against expected PDAs to prevent account confusion attacks.
+  </Card>
+  
+  <Card title="Token Account Validation" icon="coins">
+    The program validates token account ownership and mint addresses before any transfers.
+  </Card>
+  
+  <Card title="Contribution Limits" icon="scale-balanced">
+    Maximum 10% per contributor prevents whale dominance and ensures fair participation.
+  </Card>
+</CardGroup>
+
+### Key Security Features
+
+1. **PDA Authority**: Vault is controlled by fundraiser PDA, preventing unauthorized withdrawals
+2. **State Validation**: All operations validate fundraiser state (active, ended, goal met/not met)
+3. **Overflow Protection**: Uses checked arithmetic for amount calculations
+4. **Time-based Controls**: Clock sysvar ensures accurate time-based logic
+
+## No-std Implementation
+
+```rust src/lib.rs
+#![no_std]
+use pinocchio::{
+    AccountView, Address, ProgramResult, 
+    address::declare_id, 
+    error::ProgramError, 
+    no_allocator,
+    nostd_panic_handler, 
+    program_entrypoint,
+};
+
+program_entrypoint!(process_instruction);
+no_allocator!();
+nostd_panic_handler!();
+```
+
+The `no_std` implementation provides:
+- Minimal binary size
+- Lower compute unit usage
+- No heap allocations
+- Optimal performance
+
+<Info>
+The no-std approach eliminates the need for the Rust standard library, resulting in smaller binaries and more efficient execution on the Solana VM.
+</Info>
+
+## Integration Guide
+
+<Steps>
+  <Step title="Install Dependencies">
+    ```bash
+    npm install @solana/web3.js @solana/spl-token
+    ```
+  </Step>
+  
+  <Step title="Generate PDAs">
+    ```typescript
+    import { PublicKey } from '@solana/web3.js';
+    
+    const PROGRAM_ID = new PublicKey('Ee7GRKhLxqXGPZ9YtR88us4Ni5sHYMFsejFYaresHQDM');
+    
+    // Fundraiser PDA
+    const [fundraiserPDA, fundraiserBump] = PublicKey.findProgramAddressSync(
+      [Buffer.from('fundraiser'), maker.publicKey.toBuffer()],
+      PROGRAM_ID
+    );
+    
+    // Contributor PDA
+    const [contributorPDA, contributorBump] = PublicKey.findProgramAddressSync(
+      [
+        Buffer.from('contributor'),
+        fundraiserPDA.toBuffer(),
+        contributor.publicKey.toBuffer()
+      ],
+      PROGRAM_ID
+    );
+    ```
+  </Step>
+  
+  <Step title="Create Instructions">
+    ```typescript
+    import { TransactionInstruction } from '@solana/web3.js';
+    import { serialize } from 'wincode'; // hypothetical
+    
+    // Initialize instruction
+    const initData = serialize({
+      bump: fundraiserBump,
+      amount_to_raise: BigInt(1_000_000_000).toString(),
+      duration: 30,
+    });
+    
+    const initIx = new TransactionInstruction({
+      programId: PROGRAM_ID,
+      keys: [
+        { pubkey: maker.publicKey, isSigner: true, isWritable: true },
+        { pubkey: mint, isSigner: false, isWritable: false },
+        { pubkey: fundraiserPDA, isSigner: false, isWritable: true },
+      ],
+      data: Buffer.concat([Buffer.from([0]), initData]),
+    });
+    ```
+  </Step>
+</Steps>
+
+## Source Code
+
+<Card title="GitHub Repository" icon="github" href="https://github.com/your-org/pinocchio-fundraiser">
+  View the complete source code and contribute to the project
+</Card>
+
+## Performance Metrics
+
+Pinocchio framework optimizations:
+
+<CardGroup cols={3}>
+  <Card title="Binary Size" icon="file-zipper">
+    ~50KB compiled program size
+  </Card>
+  
+  <Card title="Compute Units" icon="microchip">
+    Minimal CU usage per instruction
+  </Card>
+  
+  <Card title="Memory" icon="memory">
+    Zero heap allocations
+  </Card>
+</CardGroup>

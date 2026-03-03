@@ -1,0 +1,683 @@
+---
+title: Anchor Framework Guide
+description: Build Solana programs faster with Anchor's high-level abstractions and built-in security checks
+icon: anchor
+---
+
+## Overview
+
+Anchor is the most popular framework for Solana development, providing Rust macros and abstractions that dramatically reduce boilerplate code while adding automatic security checks. It's the recommended framework for most Solana programs.
+
+<Info>
+Anchor programs used in Turbin3 Q1 2026 Accelerator:
+- **tuktuk_gpt_oracle**: AI agent with cross-program invocations to Solana GPT Oracle and TukTuk scheduler
+</Info>
+
+## Why Anchor?
+
+<CardGroup cols={2}>
+  <Card title="Less Boilerplate" icon="code">
+    Reduce code by 70% with macros and automatic serialization
+  </Card>
+  <Card title="Security Checks" icon="shield">
+    Automatic account validation, ownership checks, and signer verification
+  </Card>
+  <Card title="Type Safety" icon="check">
+    Strongly-typed accounts and instruction data with compile-time checks
+  </Card>
+  <Card title="Developer Experience" icon="rocket">
+    Built-in testing framework, IDL generation, and TypeScript client
+  </Card>
+</CardGroup>
+
+## Core Concepts
+
+### Program Declaration with #[program]
+
+Define your program's instruction handlers in a module annotated with `#[program]`:
+
+```rust lib.rs
+use anchor_lang::prelude::*;
+mod instructions;
+use instructions::*;
+
+mod state;
+
+declare_id!("DvdmHN2XpPSzSNE8y3ieb13Emr6irm6gmHjEDe3mbe4g");
+
+#[program]
+pub mod tuktuk_gpt_oracle {
+    use super::*;
+
+    const AGENT_DESC: &str = "You maybe a helpful assistant.";
+
+    pub fn initialize(ctx: Context<Initialize>) -> Result<()> {
+        ctx.accounts.initialize(AGENT_DESC.to_string())
+    }
+
+    pub fn interact_agent(ctx: Context<InteractAgent>, text: String) -> Result<()> {
+        ctx.accounts.interact_agent(text)
+    }
+
+    pub fn callback_from_agent(ctx: Context<CallbackFromAgent>, response: String) -> Result<()> {
+        ctx.accounts.callback_from_agent(response)
+    }
+
+    pub fn schedule(ctx: Context<Schedule>, text: String, task_id: u16) -> Result<()> {
+        ctx.accounts.schedule(text, task_id, &ctx.bumps)
+    }
+}
+```
+
+<Info>
+From **tuktuk_gpt_oracle** (tuktuk_gpt_oracle/programs/tuktuk_gpt_oracle/src/lib.rs:1-30)
+</Info>
+
+<Note>
+- `declare_id!` defines your program's on-chain address
+- Each public function becomes an instruction
+- `Context<T>` provides access to accounts and program state
+- Anchor automatically handles serialization and deserialization
+</Note>
+
+### Account Structures with #[derive(Accounts)]
+
+Define account validation rules using the `#[derive(Accounts)]` macro:
+
+```rust instructions/solanagpt.rs
+use anchor_lang::prelude::*;
+use crate::state::Agent;
+
+#[derive(Accounts)]
+pub struct Initialize<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    
+    #[account(
+        init,
+        payer = payer,
+        space = 8 + 32,
+        seeds = [b"agent"],
+        bump
+    )]
+    pub agent: Account<'info, Agent>,
+    
+    /// CHECK: Checked in oracle program
+    #[account(mut)]
+    pub llm_context: AccountInfo<'info>,
+    
+    #[account(mut)]
+    pub counter: Account<'info, Counter>,
+    
+    pub system_program: Program<'info, System>,
+    
+    /// CHECK: Checked oracle id
+    #[account(address = solana_gpt_oracle::ID)]
+    pub oracle_program: AccountInfo<'info>,
+}
+```
+
+<Info>
+From **tuktuk_gpt_oracle** (tuktuk_gpt_oracle/programs/tuktuk_gpt_oracle/src/instructions/solanagpt.rs:6-27)
+</Info>
+
+<Accordion title="Account Attribute Breakdown">
+  - `#[account(mut)]`: Account data can be modified
+  - `#[account(init, ...)]`: Initialize a new account
+  - `payer = payer`: Who pays for account creation
+  - `space = 8 + 32`: Account size (8-byte discriminator + data)
+  - `seeds = [b"agent"]`: PDA seeds
+  - `bump`: Automatically find and validate PDA bump seed
+  - `address = ...`: Validate account address matches expected value
+  - `/// CHECK:`: Document why unchecked account is safe
+</Accordion>
+
+### State Accounts with #[account]
+
+Define on-chain state structures:
+
+```rust state.rs
+use anchor_lang::prelude::*;
+
+#[account]
+pub struct Agent {
+    pub context: Pubkey,
+}
+```
+
+<Info>
+From **tuktuk_gpt_oracle** (tuktuk_gpt_oracle/programs/tuktuk_gpt_oracle/src/state.rs:1-6)
+</Info>
+
+<Note>
+Anchor automatically adds an 8-byte discriminator to each account for type safety. Always add `8 +` to your space calculation.
+</Note>
+
+## Account Validation Patterns
+
+### PDA Accounts with Seeds
+
+Anchor makes PDA validation automatic:
+
+```rust
+#[derive(Accounts)]
+pub struct InteractAgent<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    
+    /// CHECK: Checked in oracle program
+    #[account(mut)]
+    pub interaction: AccountInfo<'info>,
+    
+    #[account(seeds = [b"agent"], bump)]
+    pub agent: Account<'info, Agent>,
+    
+    #[account(address = agent.context)]
+    pub context_account: Account<'info, ContextAccount>,
+    
+    /// CHECK: Checked oracle id
+    #[account(address = solana_gpt_oracle::ID)]
+    pub oracle_program: AccountInfo<'info>,
+    
+    pub system_program: Program<'info, System>,
+}
+```
+
+<Info>
+From **tuktuk_gpt_oracle** (tuktuk_gpt_oracle/programs/tuktuk_gpt_oracle/src/instructions/solanagpt.rs:48-63)
+</Info>
+
+<Tabs>
+  <Tab title="Seeds Validation">
+    ```rust
+    #[account(seeds = [b"agent"], bump)]
+    pub agent: Account<'info, Agent>,
+    ```
+    Automatically validates the account is a PDA derived from the specified seeds.
+  </Tab>
+
+  <Tab title="Address Validation">
+    ```rust
+    #[account(address = agent.context)]
+    pub context_account: Account<'info, ContextAccount>,
+    ```
+    Validates the account address matches the value in another account's field.
+  </Tab>
+
+  <Tab title="Program Address">
+    ```rust
+    #[account(address = solana_gpt_oracle::ID)]
+    pub oracle_program: AccountInfo<'info>,
+    ```
+    Validates the account address matches a known program ID.
+  </Tab>
+</Tabs>
+
+### Complex PDA Seeds
+
+Use instruction parameters in seed derivation:
+
+```rust instructions/schedule.rs
+#[derive(Accounts)]
+pub struct Schedule<'info> {
+    #[account(mut)]
+    pub user: Signer<'info>,
+    
+    /// CHECK: Checked in oracle program
+    #[account(mut)]
+    pub interaction: AccountInfo<'info>,
+    
+    #[account(seeds = [b"agent"], bump)]
+    pub agent: Account<'info, Agent>,
+    
+    #[account(address = agent.context)]
+    pub context_account: Account<'info, ContextAccount>,
+    
+    /// CHECK: Checked oracle id
+    #[account(address = solana_gpt_oracle::ID)]
+    pub oracle_program: AccountInfo<'info>,
+
+    #[account(mut)]
+    /// CHECK: Don't need to parse this account, just using it in CPI
+    pub task_queue: UncheckedAccount<'info>,
+    
+    /// CHECK: Don't need to parse this account, just using it in CPI
+    pub task_queue_authority: UncheckedAccount<'info>,
+    
+    /// CHECK: Initialized in CPI
+    #[account(mut)]
+    pub task: UncheckedAccount<'info>,
+    
+    /// CHECK: Via seeds
+    #[account(
+        mut,
+        seeds = [b"queue_authority"],
+        bump
+    )]
+    pub queue_authority: AccountInfo<'info>,
+    
+    pub system_program: Program<'info, System>,
+    pub tuktuk_program: Program<'info, Tuktuk>,
+}
+```
+
+<Info>
+From **tuktuk_gpt_oracle** (tuktuk_gpt_oracle/programs/tuktuk_gpt_oracle/src/instructions/schedule.rs:21-53)
+</Info>
+
+<Warning>
+Always document unchecked accounts with `/// CHECK:` comments explaining why they're safe. Anchor will warn you if you don't.
+</Warning>
+
+## Implementing Instruction Logic
+
+### Method Implementation on Context
+
+Implement business logic in methods on your account structs:
+
+```rust instructions/solanagpt.rs
+impl<'info> Initialize<'info> {
+    pub fn initialize(&mut self, agent_desc: String) -> Result<()> {
+        self.agent.context = self.llm_context.key();
+
+        // Create the context for the AI agent
+        let cpi_program = self.oracle_program.to_account_info();
+        let cpi_accounts = solana_gpt_oracle::cpi::accounts::CreateLlmContext {
+            payer: self.payer.to_account_info(),
+            counter: self.counter.to_account_info(),
+            context_account: self.llm_context.to_account_info(),
+            system_program: self.system_program.to_account_info(),
+        };
+        let cpi_ctx = CpiContext::new(cpi_program, cpi_accounts);
+        solana_gpt_oracle::cpi::create_llm_context(cpi_ctx, agent_desc)?;
+
+        Ok(())
+    }
+}
+```
+
+<Info>
+From **tuktuk_gpt_oracle** (tuktuk_gpt_oracle/programs/tuktuk_gpt_oracle/src/instructions/solanagpt.rs:28-45)
+</Info>
+
+### Handling Callbacks
+
+Implement callback handlers for cross-program invocations:
+
+```rust
+#[derive(Accounts)]
+pub struct CallbackFromAgent<'info> {
+    /// CHECK: Checked in oracle program
+    pub identity: Account<'info, Identity>,
+}
+
+impl<'info> CallbackFromAgent<'info> {
+    pub fn callback_from_agent(&mut self, response: String) -> Result<()> {
+        // Check if the callback is from the LLM program
+        if !self.identity.to_account_info().is_signer {
+            return Err(ProgramError::InvalidAccountData.into());
+        }
+        // Do something with the response
+        msg!("Agent Response: {:?}", response);
+        Ok(())
+    }
+}
+```
+
+<Info>
+From **tuktuk_gpt_oracle** (tuktuk_gpt_oracle/programs/tuktuk_gpt_oracle/src/instructions/solanagpt.rs:66-99)
+</Info>
+
+## Cross-Program Invocations (CPI)
+
+### Basic CPI Pattern
+
+Make CPIs using Anchor's CPI module:
+
+```rust
+impl<'info> InteractAgent<'info> {
+    pub fn interact_agent(&mut self, text: String) -> Result<()> {
+        let cpi_program = self.oracle_program.to_account_info();
+        let cpi_accounts = solana_gpt_oracle::cpi::accounts::InteractWithLlm {
+            payer: self.payer.to_account_info(),
+            interaction: self.interaction.to_account_info(),
+            context_account: self.context_account.to_account_info(),
+            system_program: self.system_program.to_account_info(),
+        };
+        let cpi_ctx = CpiContext::new(cpi_program, cpi_accounts);
+        let disc: [u8; 8] = crate::instruction::CallbackFromAgent::DISCRIMINATOR
+            .try_into()
+            .expect("Discriminator must be 8 bytes");
+        solana_gpt_oracle::cpi::interact_with_llm(cpi_ctx, text, ID, disc, None)?;
+
+        Ok(())
+    }
+}
+```
+
+<Info>
+From **tuktuk_gpt_oracle** (tuktuk_gpt_oracle/programs/tuktuk_gpt_oracle/src/instructions/solanagpt.rs:70-87)
+</Info>
+
+<Steps>
+  <Step title="Get Program Account">
+    Convert the program account to `AccountInfo`:
+    ```rust
+    let cpi_program = self.oracle_program.to_account_info();
+    ```
+  </Step>
+
+  <Step title="Prepare CPI Accounts">
+    Use the target program's generated CPI accounts struct:
+    ```rust
+    let cpi_accounts = solana_gpt_oracle::cpi::accounts::InteractWithLlm {
+        payer: self.payer.to_account_info(),
+        interaction: self.interaction.to_account_info(),
+        // ...
+    };
+    ```
+  </Step>
+
+  <Step title="Create CPI Context">
+    ```rust
+    let cpi_ctx = CpiContext::new(cpi_program, cpi_accounts);
+    ```
+  </Step>
+
+  <Step title="Invoke CPI Function">
+    Call the generated CPI function:
+    ```rust
+    solana_gpt_oracle::cpi::interact_with_llm(cpi_ctx, text, ID, disc, None)?;
+    ```
+  </Step>
+</Steps>
+
+### CPI with Signer Seeds
+
+Make CPIs with PDA signers:
+
+```rust instructions/schedule.rs
+impl<'info> Schedule<'info> {
+    pub fn schedule(&mut self, text: String, task_id: u16, bumps: &ScheduleBumps) -> Result<()> {
+        // Compile the transaction to schedule
+        let (compiled_tx, _) = compile_transaction(
+            vec![Instruction {
+                program_id: crate::ID,
+                accounts: crate::__cpi_client_accounts_interact_agent::InteractAgent {
+                    payer: self.user.to_account_info(),
+                    interaction: self.interaction.to_account_info(),
+                    agent: self.agent.to_account_info(),
+                    context_account: self.context_account.to_account_info(),
+                    oracle_program: self.oracle_program.to_account_info(),
+                    system_program: self.system_program.to_account_info(),
+                }
+                .to_account_metas(None)
+                .to_vec(),
+                data: crate::instruction::InteractAgent { text }.data(),
+            }],
+            vec![],
+        )
+        .unwrap();
+
+        // Queue the task with TukTuk scheduler
+        queue_task_v0(
+            CpiContext::new_with_signer(
+                self.tuktuk_program.to_account_info(),
+                QueueTaskV0 {
+                    payer: self.user.to_account_info(),
+                    queue_authority: self.queue_authority.to_account_info(),
+                    task_queue: self.task_queue.to_account_info(),
+                    task_queue_authority: self.task_queue_authority.to_account_info(),
+                    task: self.task.to_account_info(),
+                    system_program: self.system_program.to_account_info(),
+                },
+                &[&["queue_authority".as_bytes(), &[bumps.queue_authority]]],
+            ),
+            QueueTaskArgsV0 {
+                trigger: TriggerV0::Now,
+                transaction: TransactionSourceV0::CompiledV0(compiled_tx),
+                crank_reward: Some(1000002),
+                free_tasks: 1,
+                id: task_id,
+                description: "test".to_string(),
+            },
+        )?;
+        Ok(())
+    }
+}
+```
+
+<Info>
+From **tuktuk_gpt_oracle** (tuktuk_gpt_oracle/programs/tuktuk_gpt_oracle/src/instructions/schedule.rs:55-100)
+</Info>
+
+<Note>
+- Use `CpiContext::new_with_signer()` for CPIs requiring PDA signatures
+- Access bump seeds via `&ctx.bumps` passed from the instruction handler
+- Seeds must be in the format: `&[&[seed1, seed2, &[bump]]]`
+</Note>
+
+## Advanced Patterns
+
+### Instruction Data Attributes
+
+Use instruction parameters in account validation:
+
+```rust
+#[derive(Accounts)]
+#[instruction(text: String)]
+pub struct InteractAgent<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    // ...
+}
+```
+
+<Info>
+From **tuktuk_gpt_oracle** (tuktuk_gpt_oracle/programs/tuktuk_gpt_oracle/src/instructions/solanagpt.rs:47-48)
+</Info>
+
+This makes `text` available in constraint expressions like `seeds = [text.as_bytes()]`.
+
+### Accessing Discriminators
+
+Get instruction discriminators for callbacks:
+
+```rust
+let disc: [u8; 8] = crate::instruction::CallbackFromAgent::DISCRIMINATOR
+    .try_into()
+    .expect("Discriminator must be 8 bytes");
+```
+
+<Info>
+From **tuktuk_gpt_oracle** (tuktuk_gpt_oracle/programs/tuktuk_gpt_oracle/src/instructions/solanagpt.rs:80-82)
+</Info>
+
+### Building Instructions Programmatically
+
+Construct instructions for scheduling or composability:
+
+```rust
+use anchor_lang::solana_program::instruction::Instruction;
+
+let instruction = Instruction {
+    program_id: crate::ID,
+    accounts: crate::__cpi_client_accounts_interact_agent::InteractAgent {
+        payer: self.user.to_account_info(),
+        interaction: self.interaction.to_account_info(),
+        agent: self.agent.to_account_info(),
+        context_account: self.context_account.to_account_info(),
+        oracle_program: self.oracle_program.to_account_info(),
+        system_program: self.system_program.to_account_info(),
+    }
+    .to_account_metas(None)
+    .to_vec(),
+    data: crate::instruction::InteractAgent { text }.data(),
+};
+```
+
+<Info>
+From **tuktuk_gpt_oracle** (tuktuk_gpt_oracle/programs/tuktuk_gpt_oracle/src/instructions/schedule.rs:58-71)
+</Info>
+
+## Account Types Reference
+
+<AccordionGroup>
+  <Accordion title="Account<'info, T>">
+    Anchor-defined account with automatic deserialization and ownership checks.
+    
+    ```rust
+    #[account(init, payer = payer, space = 8 + 32)]
+    pub agent: Account<'info, Agent>,
+    ```
+  </Accordion>
+
+  <Accordion title="AccountInfo<'info>">
+    Raw Solana account. Use when you don't need Anchor's validation.
+    
+    ```rust
+    /// CHECK: Checked in oracle program
+    #[account(mut)]
+    pub llm_context: AccountInfo<'info>,
+    ```
+  </Accordion>
+
+  <Accordion title="Signer<'info>">
+    Account that must be a transaction signer.
+    
+    ```rust
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    ```
+  </Accordion>
+
+  <Accordion title="Program<'info, T>">
+    Reference to another program.
+    
+    ```rust
+    pub system_program: Program<'info, System>,
+    pub oracle_program: Program<'info, OracleProgram>,
+    ```
+  </Accordion>
+
+  <Accordion title="UncheckedAccount<'info>">
+    Account without automatic checks. Must document why it's safe.
+    
+    ```rust
+    /// CHECK: Don't need to parse this account, just using it in CPI
+    pub task_queue: UncheckedAccount<'info>,
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Testing with Anchor
+
+Anchor provides a built-in testing framework:
+
+```typescript tests/program.ts
+import * as anchor from "@coral-xyz/anchor";
+import { Program } from "@coral-xyz/anchor";
+import { TuktukGptOracle } from "../target/types/tuktuk_gpt_oracle";
+
+describe("tuktuk_gpt_oracle", () => {
+  const provider = anchor.AnchorProvider.env();
+  anchor.setProvider(provider);
+
+  const program = anchor.workspace.TuktukGptOracle as Program<TuktukGptOracle>;
+
+  it("Initializes the agent", async () => {
+    const [agentPda] = anchor.web3.PublicKey.findProgramAddressSync(
+      [Buffer.from("agent")],
+      program.programId
+    );
+
+    await program.methods
+      .initialize()
+      .accounts({
+        agent: agentPda,
+        // Anchor auto-fills remaining accounts
+      })
+      .rpc();
+
+    const agentAccount = await program.account.agent.fetch(agentPda);
+    console.log("Agent context:", agentAccount.context.toString());
+  });
+});
+```
+
+## Best Practices
+
+<CardGroup cols={2}>
+  <Card title="Account Validation" icon="shield-check">
+    Use Anchor's constraint system instead of manual checks whenever possible
+  </Card>
+  <Card title="Document Unchecked" icon="file-lines">
+    Always add `/// CHECK:` comments explaining why unchecked accounts are safe
+  </Card>
+  <Card title="Space Calculation" icon="calculator">
+    Remember to add 8 bytes for discriminator: `space = 8 + data_size`
+  </Card>
+  <Card title="Error Handling" icon="triangle-exclamation">
+    Define custom errors with `#[error_code]` for better debugging
+  </Card>
+</CardGroup>
+
+## Common Constraints
+
+```rust
+// Mutable account
+#[account(mut)]
+
+// Initialize new account
+#[account(init, payer = payer, space = 8 + 32)]
+
+// PDA with seeds
+#[account(seeds = [b"prefix", user.key().as_ref()], bump)]
+
+// Close account and return lamports
+#[account(mut, close = destination)]
+
+// Validate address
+#[account(address = expected_pubkey)]
+
+// Has one - data account owns another account
+#[account(has_one = owner)]
+
+// Constraint expression
+#[account(constraint = account.value > 100)]
+```
+
+## Anchor vs Pinocchio
+
+<CardGroup cols={2}>
+  <Card title="Use Anchor When" icon="anchor">
+    - Building complex programs quickly
+    - Need automatic security checks
+    - Want TypeScript client generation
+    - Prioritize developer experience
+  </Card>
+  <Card title="Use Pinocchio When" icon="feather">
+    - Optimizing for compute units
+    - Need smallest possible binary
+    - Require no-std compatibility
+    - Want maximum control
+  </Card>
+</CardGroup>
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Solana Development" icon="code" href="/guides/solana-development">
+    Learn core Solana concepts applicable to all frameworks
+  </Card>
+  <Card title="Pinocchio Framework" icon="feather" href="/guides/pinocchio-framework">
+    Explore lightweight alternative for performance-critical programs
+  </Card>
+</CardGroup>
+
+## Resources
+
+- [Anchor Documentation](https://www.anchor-lang.com/)
+- [Anchor GitHub](https://github.com/coral-xyz/anchor)
+- [Anchor by Example](https://examples.anchor-lang.com/)
+- [tuktuk_gpt_oracle Source](https://github.com/turbin3/source/tuktuk_gpt_oracle)

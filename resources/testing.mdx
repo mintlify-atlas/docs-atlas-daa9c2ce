@@ -1,0 +1,597 @@
+---
+title: Testing
+description: Testing approaches and frameworks used in Turbin3 Q1 2026 Accelerator projects
+icon: flask
+---
+
+This guide covers the testing strategies and frameworks used across the portfolio projects, including LiteSVM for lightweight testing, Anchor test framework, and Rust unit tests.
+
+## Testing Frameworks
+
+### LiteSVM Testing
+
+LiteSVM provides a lightweight Solana Virtual Machine for fast, deterministic testing without requiring a full validator. Used extensively in Escrow-Pinocchio and pinocchio-fundraiser projects.
+
+<Accordion title="Why LiteSVM?">
+  - **Fast execution**: Tests run in milliseconds instead of seconds
+  - **No validator required**: Pure Rust testing environment
+  - **Deterministic**: Consistent results across runs
+  - **Easy debugging**: Standard Rust debugging tools work
+</Accordion>
+
+#### Setting Up LiteSVM
+
+<Steps>
+  <Step title="Build the program">
+    First, compile your program to the BPF bytecode:
+    
+    ```bash
+    cargo build-sbf
+    ```
+  </Step>
+  
+  <Step title="Create test setup">
+    Initialize LiteSVM, create a payer, and load your program:
+    
+    ```rust
+    use litesvm::LiteSVM;
+    use solana_keypair::Keypair;
+    use solana_native_token::LAMPORTS_PER_SOL;
+    use solana_signer::Signer;
+    use std::path::PathBuf;
+
+    fn setup() -> (LiteSVM, Keypair) {
+        let mut svm = LiteSVM::new();
+        let payer = Keypair::new();
+
+        svm.airdrop(&payer.pubkey(), 10 * LAMPORTS_PER_SOL)
+            .expect("Airdrop failed");
+
+        // Load program SO file
+        let so_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/sbpf-solana-solana/release/escrow.so");
+
+        let program_data = std::fs::read(so_path)
+            .expect("Failed to read program SO file");
+
+        svm.add_program(PROGRAM_ID, &program_data)
+            .expect("Failed to add program");
+
+        (svm, payer)
+    }
+    ```
+    
+    <Note>From Escrow-Pinocchio tests/mod.rs:33-50</Note>
+  </Step>
+  
+  <Step title="Write test cases">
+    Create transactions and send them to the virtual machine:
+    
+    ```rust
+    #[test]
+    fn test_make_instruction() {
+        let (mut svm, maker) = setup();
+        
+        // Create mints and ATAs
+        let mint_a = CreateMint::new(&mut svm, &maker)
+            .decimals(6)
+            .authority(&maker.pubkey())
+            .send()
+            .unwrap();
+        
+        // Build instruction
+        let make_ix = Instruction {
+            program_id: PROGRAM_ID,
+            accounts: vec![...],
+            data: make_data,
+        };
+        
+        // Execute transaction
+        let message = Message::new(&[make_ix], Some(&maker.pubkey()));
+        let tx = Transaction::new(&[&maker], message, svm.latest_blockhash());
+        svm.send_transaction(tx).expect("Make instruction failed");
+    }
+    ```
+    
+    <Note>From Escrow-Pinocchio tests/mod.rs:127-133</Note>
+  </Step>
+</Steps>
+
+#### Token Operations with LiteSVM
+
+The `litesvm_token` crate provides helpers for SPL Token operations:
+
+<CodeGroup>
+
+```rust Creating Mints
+use litesvm_token::CreateMint;
+
+let mint = CreateMint::new(&mut svm, &payer)
+    .decimals(6)
+    .authority(&payer.pubkey())
+    .send()
+    .unwrap();
+```
+
+```rust Creating Token Accounts
+use litesvm_token::CreateAssociatedTokenAccount;
+
+let token_account = CreateAssociatedTokenAccount::new(
+    &mut svm, 
+    &payer, 
+    &mint
+)
+.owner(&owner.pubkey())
+.send()
+.unwrap();
+```
+
+```rust Minting Tokens
+use litesvm_token::MintTo;
+
+MintTo::new(&mut svm, &authority, &mint, &token_account, 1_000_000)
+    .owner(&authority)
+    .send()
+    .unwrap();
+```
+
+</CodeGroup>
+
+<Note>Examples from Escrow-Pinocchio tests/mod.rs:53-82</Note>
+
+#### Advanced Test Patterns
+
+<Accordion title="Test State Management">
+  Organize test state in structs for reusability:
+  
+  ```rust
+  pub struct MakeState {
+      pub mint_a: Address,
+      pub mint_b: Address,
+      pub maker_ata_a: Address,
+      pub escrow_pda: Address,
+      pub vault: Address,
+      pub bump: u8,
+      pub amount_to_receive: u64,
+      pub amount_to_give: u64,
+  }
+  
+  fn run_make(svm: &mut LiteSVM, maker: &Keypair) -> MakeState {
+      // Setup and execute make instruction
+      // Return state for use in subsequent tests
+  }
+  ```
+  
+  From Escrow-Pinocchio tests/mod.rs:22-31
+</Accordion>
+
+<Accordion title="Testing Multiple Instructions">
+  Chain multiple instructions to test full workflows:
+  
+  ```rust
+  #[test]
+  fn test_take_instruction() {
+      let (mut svm, maker) = setup();
+      let state = run_make(&mut svm, &maker);
+      
+      let taker = Keypair::new();
+      svm.airdrop(&taker.pubkey(), LAMPORTS_PER_SOL)
+          .expect("Airdrop taker");
+      
+      // Setup taker accounts and execute take
+      let take_ix = Instruction { /* ... */ };
+      let tx = Transaction::new(&[&taker], msg, svm.latest_blockhash());
+      svm.send_transaction(tx).expect("Take instruction failed");
+  }
+  ```
+  
+  From Escrow-Pinocchio tests/mod.rs:162-218
+</Accordion>
+
+### Anchor Test Framework
+
+The tuktuk_gpt_oracle project uses Anchor's TypeScript testing framework for integration tests.
+
+#### Test Configuration
+
+Configure tests in `Anchor.toml`:
+
+```toml
+[scripts]
+test = "yarn run ts-mocha -p ./tsconfig.json -t 1000000 tests/**/*.ts"
+
+[provider]
+cluster = "devnet"
+wallet = "~/.config/solana/id.json"
+```
+
+<Note>From tuktuk_gpt_oracle/Anchor.toml:14-19</Note>
+
+#### Writing Anchor Tests
+
+<Steps>
+  <Step title="Setup test environment">
+    ```typescript
+    import * as anchor from "@coral-xyz/anchor";
+    import { Program } from "@coral-xyz/anchor";
+    import { TuktukGptOracle } from "../target/types/tuktuk_gpt_oracle";
+
+    describe("tuktuk_gpt_oracle", () => {
+      const provider = anchor.AnchorProvider.env();
+      anchor.setProvider(provider);
+
+      const program = anchor.workspace.tuktukGptOracle as Program<TuktukGptOracle>;
+    });
+    ```
+    
+    <Note>From tuktuk_gpt_oracle/tests/tuktuk_gpt_oracle.ts:9-14</Note>
+  </Step>
+  
+  <Step title="Derive PDAs">
+    ```typescript
+    const agentAddress = anchor.web3.PublicKey.findProgramAddressSync(
+      [Buffer.from("agent")],
+      program.programId
+    )[0];
+
+    const queueAuthority = anchor.web3.PublicKey.findProgramAddressSync(
+      [Buffer.from("queue_authority")],
+      program.programId
+    )[0];
+    ```
+    
+    <Note>From tuktuk_gpt_oracle/tests/tuktuk_gpt_oracle.ts:21-24, 39-42</Note>
+  </Step>
+  
+  <Step title="Call program instructions">
+    ```typescript
+    it("ScheduleCallback!", async () => {
+      const task_id = 10;
+      const text = "Hello, My name is Namay Gupta. Wassup?";
+      
+      const tx = await program.methods
+        .schedule(text, task_id)
+        .accountsPartial({
+          agent: agentAddress,
+          contextAccount: agent.context,
+          interaction: interactionAddress,
+          taskQueue: taskQueue,
+          queueAuthority: queueAuthority,
+          systemProgram: anchor.web3.SystemProgram.programId,
+        })
+        .rpc();
+        
+      console.log("Your transaction signature", tx);
+    });
+    ```
+    
+    <Note>From tuktuk_gpt_oracle/tests/tuktuk_gpt_oracle.ts:95-116</Note>
+  </Step>
+</Steps>
+
+<Tip>
+  Use `xit` instead of `it` to skip tests during development:
+  
+  ```typescript
+  xit("InitializeContext!", async () => {
+    // This test will be skipped
+  });
+  ```
+</Tip>
+
+### Rust Unit Tests
+
+The general_storage_rust project demonstrates comprehensive unit testing patterns.
+
+#### Basic Test Structure
+
+```rust
+#[test]
+fn test_general_storage_borsh() {
+    let mut borsh_storage: GeneralStorage<TestData, Borsh> = 
+        GeneralStorage::new(Borsh);
+    
+    let test_data = TestData {
+        name: "Namay".to_string(),
+        age: 24,
+    };
+    
+    borsh_storage.save(&test_data).expect("saving failed");
+    let loaded = borsh_storage.load().unwrap();
+    
+    assert_eq!(loaded, test_data);
+    assert!(borsh_storage.has_data());
+}
+```
+
+<Note>From general_storage_rust/src/lib.rs:103-114</Note>
+
+#### Testing Multiple Serializers
+
+<CodeGroup>
+
+```rust Borsh
+#[test]
+fn test_general_storage_borsh() {
+    let mut storage: GeneralStorage<TestData, Borsh> = 
+        GeneralStorage::new(Borsh);
+    
+    storage.save(&test_data).expect("saving failed");
+    let loaded = storage.load().unwrap();
+    assert_eq!(loaded, test_data);
+}
+```
+
+```rust JSON
+#[test]
+fn test_general_storage_json() {
+    let mut storage: GeneralStorage<TestData, Json> = 
+        GeneralStorage::new(Json);
+    
+    storage.save(&test_data).expect("saving failed");
+    let loaded = storage.load().unwrap();
+    assert_eq!(loaded, test_data);
+}
+```
+
+```rust Wincode
+#[test]
+fn test_general_storage_wincode() {
+    let mut storage: GeneralStorage<TestData, Wincode> = 
+        GeneralStorage::new(Wincode);
+    
+    storage.save(&test_data).expect("saving failed");
+    let loaded = storage.load().unwrap();
+    assert_eq!(loaded, test_data);
+}
+```
+
+</CodeGroup>
+
+<Note>From general_storage_rust/src/lib.rs:103-138</Note>
+
+#### Testing Conversions
+
+```rust
+#[test]
+fn test_general_storage_convert() {
+    let mut json_storage: GeneralStorage<TestData, Json> = 
+        GeneralStorage::new(Json);
+    
+    let test_data = TestData {
+        name: "Namay".to_string(),
+        age: 24,
+    };
+    
+    json_storage.save(&test_data).expect("saving failed");
+    let loaded1 = json_storage.load().unwrap();
+    assert_eq!(loaded1, test_data);
+    
+    // Convert to different serializer
+    let new_borsh_storage = json_storage
+        .convert(Borsh)
+        .expect("converting failed");
+    
+    let loaded2 = new_borsh_storage.load().unwrap();
+    assert_eq!(loaded2, test_data);
+}
+```
+
+<Note>From general_storage_rust/src/lib.rs:139-155</Note>
+
+## Test Helpers and Utilities
+
+### Common Test Setup
+
+Organize test utilities in a common module:
+
+```rust
+// tests/common/setup.rs
+pub fn setup() -> (LiteSVM, Keypair) {
+    let mut svm = LiteSVM::new();
+    let payer = Keypair::new();
+    
+    svm.airdrop(&payer.pubkey(), 10 * LAMPORTS_PER_SOL)
+        .expect("Failed to airdrop SOL to payer");
+    
+    let so_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/deploy/pinocchio_fundraiser.so");
+    let program_data = std::fs::read(&so_path)
+        .expect("Failed to read program SO file");
+    
+    svm.add_program(PROGRAM_ID, &program_data)
+        .expect("Failed to add program");
+    
+    (svm, payer)
+}
+```
+
+<Note>From pinocchio-fundraiser/tests/common/setup.rs:14-34</Note>
+
+### PDA Derivation Helpers
+
+```rust
+// tests/common/setup.rs
+pub fn fundraiser_pda(maker: &Address, program_id: &Address) -> (Address, u8) {
+    Address::find_program_address(
+        &[b"fundraiser".as_ref(), maker.as_ref()],
+        program_id
+    )
+}
+
+pub fn contributor_pda(
+    fundraiser: &Address,
+    contributor: &Address,
+    program_id: &Address,
+) -> (Address, u8) {
+    Address::find_program_address(
+        &[
+            b"contributor".as_ref(),
+            fundraiser.as_ref(),
+            contributor.as_ref(),
+        ],
+        program_id,
+    )
+}
+```
+
+<Note>From pinocchio-fundraiser/tests/common/setup.rs:36-55</Note>
+
+### Token Helper Functions
+
+```rust
+// tests/common/setup.rs
+pub fn create_mint(
+    svm: &mut LiteSVM,
+    payer: &Keypair,
+    decimals: u8,
+    authority: &Address,
+) -> Address {
+    CreateMint::new(svm, payer)
+        .decimals(decimals)
+        .authority(authority)
+        .send()
+        .expect("Failed to create mint")
+}
+
+pub fn create_ata(
+    svm: &mut LiteSVM,
+    payer: &Keypair,
+    mint: &Address,
+    owner: &Address
+) -> Address {
+    CreateAssociatedTokenAccount::new(svm, payer, mint)
+        .owner(owner)
+        .send()
+        .expect("Failed to create ATA")
+}
+
+pub fn mint_tokens(
+    svm: &mut LiteSVM,
+    minter: &Keypair,
+    mint: &Address,
+    ata: &Address,
+    amount: u64,
+) {
+    MintTo::new(svm, minter, mint, ata, amount)
+        .owner(minter)
+        .send()
+        .expect("Failed to mint tokens");
+}
+```
+
+<Note>From pinocchio-fundraiser/tests/common/setup.rs:66-100</Note>
+
+### Instruction Builders
+
+```rust
+// tests/common/helpers.rs
+pub mod disc {
+    pub const INITIALIZE: u8 = 0;
+    pub const CONTRIBUTE: u8 = 1;
+    pub const CHECK: u8 = 2;
+    pub const REFUND: u8 = 3;
+}
+
+pub fn ix_initialize(
+    maker: &Keypair,
+    mint: Address,
+    amount_to_raise: u64,
+    duration: u8,
+) -> Instruction {
+    let (fundraiser_pda, bump) = fundraiser_pda(&maker.pubkey(), &PROGRAM_ID);
+    
+    let data = [
+        vec![disc::INITIALIZE],
+        vec![bump],
+        amount_to_raise.to_le_bytes().to_vec(),
+        vec![duration],
+    ].concat();
+    
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![...],
+        data,
+    }
+}
+```
+
+<Note>From pinocchio-fundraiser/tests/common/helpers.rs:14-46</Note>
+
+## Running Tests
+
+<CodeGroup>
+
+```bash Rust Tests
+# Run all tests
+cargo test
+
+# Run specific test
+cargo test test_make_instruction
+
+# Run tests with output
+cargo test -- --nocapture
+
+# Run tests in release mode for better performance
+cargo test --release
+```
+
+```bash Anchor Tests
+# Run all Anchor tests
+anchor test
+
+# Run tests without deploying
+anchor test --skip-deploy
+
+# Run specific test file
+yarn run ts-mocha -p ./tsconfig.json tests/specific_test.ts
+```
+
+```bash Build BPF Programs
+# For Anchor programs
+anchor build
+
+# For native Solana programs
+cargo build-sbf
+
+# Specify release mode
+cargo build-sbf --release
+```
+
+</CodeGroup>
+
+## Best Practices
+
+<Warning>
+  Always build your program with `cargo build-sbf` before running LiteSVM tests. The tests load the compiled `.so` file.
+</Warning>
+
+<Tip>
+  **Organize tests by workflow**: Group related instructions into helper functions that return state, making it easy to test instruction sequences.
+</Tip>
+
+<Tip>
+  **Use descriptive test names**: Name tests to clearly indicate what they're testing (e.g., `test_contribute`, `test_check`, `test_refund`).
+</Tip>
+
+<Tip>
+  **Test error conditions**: Don't just test the happy path. Test that your program correctly rejects invalid inputs and states.
+</Tip>
+
+<Tip>
+  **Measure compute units**: Use `TransactionMetadata.compute_units_consumed` to track and optimize your program's compute usage.
+  
+  ```rust
+  let meta = svm.send_transaction(tx).expect("Transaction failed");
+  println!("Compute units: {}", meta.compute_units_consumed);
+  ```
+  
+  From pinocchio-fundraiser/tests/fundraiser_tests.rs:149
+</Tip>
+
+## Related Resources
+
+- [Deployment Guide](/resources/deployment) - Learn how to deploy tested programs
+- [Best Practices](/resources/best-practices) - Code quality and security patterns
+- [LiteSVM Documentation](https://github.com/LiteSVM/litesvm)
+- [Anchor Testing Guide](https://book.anchor-lang.com/anchor_in_depth/testing.html)

@@ -1,0 +1,283 @@
+---
+title: Getting Started
+description: Quick start guide for exploring and running the Turbin3 Q1 2026 Accelerator projects
+---
+
+## Prerequisites
+
+Before you begin, ensure you have the following tools installed:
+
+<CardGroup cols={2}>
+  <Card icon="rust">
+    **Rust**
+    
+    Version 1.75 or higher with edition 2021/2024 support
+    
+    ```bash
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+    ```
+  </Card>
+
+  <Card icon="terminal">
+    **Solana CLI**
+    
+    Latest stable version for deploying and testing programs
+    
+    ```bash
+    sh -c "$(curl -sSfL https://release.solana.com/stable/install)"
+    ```
+  </Card>
+
+  <Card icon="anchor">
+    **Anchor Framework**
+    
+    Required for the GPT oracle project
+    
+    ```bash
+    cargo install --git https://github.com/coral-xyz/anchor avm --locked --force
+    avm install latest
+    avm use latest
+    ```
+  </Card>
+
+  <Card icon="code">
+    **Node.js**
+    
+    Version 18 or higher for testing and deployment scripts
+    
+    ```bash
+    # Visit nodejs.org for installation instructions
+    ```
+  </Card>
+</CardGroup>
+
+<Note>
+  The projects use modern Rust editions (2021 and 2024) and require up-to-date toolchains.
+</Note>
+
+## Clone the Repository
+
+<Steps>
+  <Step title="Clone the source code">
+    ```bash
+    git clone <repository-url>
+    cd Q1_ACCEL_2026_NamayGupta
+    ```
+  </Step>
+
+  <Step title="Verify the structure">
+    The repository contains the following main projects:
+    
+    ```
+    .
+    ├── Escrow-Pinocchio/          # SPL token escrow smart contract
+    ├── pinocchio-fundraiser/       # Decentralized fundraising platform
+    ├── tuktuk_gpt_oracle/          # GPT oracle integration (Anchor)
+    ├── general_storage_rust/       # Generic storage library
+    └── todo_queue_cli_rust/        # CLI task management utility
+    ```
+  </Step>
+</Steps>
+
+## Repository Structure
+
+The portfolio is organized into two main categories:
+
+### Smart Contracts
+
+Solana on-chain programs built with Pinocchio and Anchor frameworks:
+
+- **Escrow-Pinocchio** - Token escrow with make, take, and cancel operations
+- **pinocchio-fundraiser** - Fundraising campaigns with contribution tracking
+- **tuktuk_gpt_oracle** - AI agent interaction and scheduled task execution
+
+### Rust Utilities
+
+Standalone Rust libraries and CLI tools:
+
+- **general_storage_rust** - Generic storage with Borsh, JSON, and Wincode serialization
+- **todo_queue_cli_rust** - Command-line task queue with persistent storage
+
+## Quick Start by Project Type
+
+<Tabs>
+  <Tab title="Pinocchio Smart Contracts">
+    Projects: `Escrow-Pinocchio`, `pinocchio-fundraiser`
+    
+    ```bash
+    # Navigate to project directory
+    cd Escrow-Pinocchio
+    
+    # Build the program
+    cargo build-sbf
+    
+    # Run tests with LiteSVM
+    cargo test
+    
+    # Deploy to devnet (requires Solana CLI configuration)
+    solana program deploy target/deploy/escrow.so
+    ```
+    
+    <Note>
+      Pinocchio projects use `cargo build-sbf` instead of `cargo build` to compile for Solana BPF target.
+    </Note>
+  </Tab>
+  
+  <Tab title="Anchor Smart Contracts">
+    Project: `tuktuk_gpt_oracle`
+    
+    ```bash
+    # Navigate to project directory
+    cd tuktuk_gpt_oracle
+    
+    # Build the program
+    anchor build
+    
+    # Run tests
+    anchor test
+    
+    # Deploy to devnet
+    anchor deploy --provider.cluster devnet
+    ```
+    
+    <Tip>
+      Ensure you have SOL in your devnet wallet before deploying:
+      ```bash
+      solana airdrop 2 --url devnet
+      ```
+    </Tip>
+  </Tab>
+  
+  <Tab title="Rust Utilities">
+    Projects: `general_storage_rust`, `todo_queue_cli_rust`
+    
+    ```bash
+    # Navigate to project directory
+    cd general_storage_rust
+    
+    # Build the library
+    cargo build
+    
+    # Run tests
+    cargo test
+    
+    # For CLI projects, build and install
+    cd ../todo_queue_cli_rust
+    cargo build --release
+    cargo install --path .
+    ```
+    
+    **Using the Todo Queue CLI:**
+    ```bash
+    # Add a task
+    todo_queue_cli_rust add "Implement new feature"
+    
+    # List all tasks
+    todo_queue_cli_rust list
+    
+    # Complete a task
+    todo_queue_cli_rust done 1
+    ```
+  </Tab>
+</Tabs>
+
+## Project Documentation
+
+Explore detailed documentation for each project:
+
+<CardGroup cols={3}>
+  <Card
+    title="Escrow Contract"
+    icon="handshake"
+    href="/projects/escrow-pinocchio"
+  >
+    SPL token escrow implementation
+  </Card>
+
+  <Card
+    title="Fundraiser Platform"
+    icon="hand-holding-heart"
+    href="/projects/pinocchio-fundraiser"
+  >
+    Decentralized fundraising program
+  </Card>
+
+  <Card
+    title="GPT Oracle"
+    icon="brain"
+    href="/projects/tuktuk-gpt-oracle"
+  >
+    AI agent integration for Solana
+  </Card>
+
+  <Card
+    title="Storage Library"
+    icon="database"
+    href="/projects/general-storage-rust"
+  >
+    Generic data persistence
+  </Card>
+
+  <Card
+    title="Todo Queue CLI"
+    icon="list-check"
+    href="/projects/todo-queue-cli"
+  >
+    Task management utility
+  </Card>
+</CardGroup>
+
+## Development Guides
+
+Learn more about the frameworks and tools used:
+
+<CardGroup cols={3}>
+  <Card
+    title="Pinocchio Framework"
+    icon="feather"
+    href="/guides/pinocchio-framework"
+  >
+    Lightweight Solana framework for optimized smart contracts
+  </Card>
+
+  <Card
+    title="Anchor Framework"
+    icon="anchor"
+    href="/guides/anchor-framework"
+  >
+    Full-featured framework for Solana program development
+  </Card>
+
+  <Card
+    title="Solana Development"
+    icon="book-open"
+    href="/guides/solana-development"
+  >
+    Core concepts and best practices
+  </Card>
+</CardGroup>
+
+## Testing and Deployment
+
+All projects include comprehensive test coverage:
+
+- **Unit Tests** - Test individual functions and modules
+- **Integration Tests** - Test program interactions using LiteSVM
+- **End-to-End Tests** - Full workflow validation
+
+<Tip>
+  For detailed testing strategies and deployment workflows, see the [Testing Resources](/resources/testing) and [Deployment Guide](/resources/deployment).
+</Tip>
+
+## Need Help?
+
+If you encounter issues or have questions:
+
+1. Check the project-specific documentation pages
+2. Review the [Best Practices](/resources/best-practices) guide
+3. Examine the test files for usage examples
+4. Explore the source code comments and documentation
+
+<Note>
+  All projects follow Rust and Solana best practices with comprehensive inline documentation.
+</Note>

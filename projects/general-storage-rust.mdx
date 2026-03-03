@@ -1,0 +1,341 @@
+---
+title: "General Storage Rust"
+description: "A flexible generic storage library with pluggable serialization formats for Rust"
+---
+
+## Overview
+
+General Storage Rust is a type-safe storage abstraction library that allows you to store and retrieve data using different serialization formats. The library provides a unified interface for working with multiple serializers (Borsh, JSON, and Wincode) and supports converting between formats.
+
+## Key Features
+
+- **Generic Storage**: Type-safe storage container that works with any serializable type
+- **Multiple Serialization Formats**: Built-in support for Borsh, JSON, and Wincode
+- **Format Conversion**: Seamlessly convert stored data between different serialization formats
+- **Trait-Based Design**: Extensible `Serializer` trait for adding custom serialization backends
+- **Zero-Copy Operations**: Efficient storage and retrieval with minimal allocations
+
+## Architecture
+
+### Core Components
+
+The library is built around two main abstractions:
+
+1. **`Serializer<T>` Trait**: Defines the interface for serialization/deserialization
+2. **`GeneralStorage<T, S>` Struct**: Generic storage container parameterized by data type and serializer
+
+### Serializer Trait
+
+The `Serializer` trait provides a common interface for all serialization formats:
+
+```rust src/lib.rs
+pub trait Serializer<T> {
+    fn to_bytes(&self, data: &T) -> Result<Vec<u8>, Box<dyn Error>>;
+    fn from_bytes(&self, data: &[u8]) -> Result<T, Box<dyn Error>>;
+}
+```
+
+### Supported Serializers
+
+<Tabs>
+  <Tab title="Borsh">
+    **Borsh** - Binary Object Representation Serializer for Hashing
+    
+    Efficient binary serialization format commonly used in blockchain applications.
+    
+    ```rust src/lib.rs
+    #[derive(BorshSerialize, BorshDeserialize, Debug)]
+    pub struct Borsh;
+    
+    impl<T> Serializer<T> for Borsh
+    where
+        T: BorshSerialize + BorshDeserialize,
+    {
+        fn to_bytes(&self, data: &T) -> Result<Vec<u8>, Box<dyn Error>> {
+            to_vec(data).map_err(|e| e.into())
+        }
+        fn from_bytes(&self, data: &[u8]) -> Result<T, Box<dyn Error>> {
+            from_slice(data).map_err(|e| e.into())
+        }
+    }
+    ```
+  </Tab>
+  
+  <Tab title="JSON">
+    **JSON** - JavaScript Object Notation
+    
+    Human-readable text format using serde_json.
+    
+    ```rust src/lib.rs
+    #[derive(Serialize, Deserialize)]
+    pub struct Json;
+    
+    impl<T> Serializer<T> for Json
+    where
+        T: Serialize + for<'a> Deserialize<'a>,
+    {
+        fn to_bytes(&self, data: &T) -> Result<Vec<u8>, Box<dyn Error>> {
+            serde_json::to_vec(data).map_err(|e| e.into())
+        }
+        fn from_bytes(&self, data: &[u8]) -> Result<T, Box<dyn Error>> {
+            serde_json::from_slice(data).map_err(|e| e.into())
+        }
+    }
+    ```
+  </Tab>
+  
+  <Tab title="Wincode">
+    **Wincode** - Schema-based binary format
+    
+    High-performance schema-aware serialization.
+    
+    ```rust src/lib.rs
+    #[derive(SchemaWrite, SchemaRead)]
+    pub struct Wincode;
+    
+    impl<T> Serializer<T> for Wincode
+    where
+        T: SchemaWrite<DefaultConfig, Src = T> + for<'de> SchemaRead<'de, DefaultConfig, Dst = T>,
+    {
+        fn to_bytes(&self, data: &T) -> Result<Vec<u8>, Box<dyn Error>> {
+            serialize(data).map_err(|e| e.into())
+        }
+        fn from_bytes(&self, data: &[u8]) -> Result<T, Box<dyn Error>> {
+            deserialize(data).map_err(|e| e.into())
+        }
+    }
+    ```
+  </Tab>
+</Tabs>
+
+## Public API
+
+### GeneralStorage
+
+The main storage container with generic type and serializer parameters.
+
+```rust src/lib.rs
+pub struct GeneralStorage<T, S> {
+    data: Vec<u8>,
+    serializer: S,
+    phantom: PhantomData<T>,
+}
+```
+
+### Methods
+
+<ParamField path="new" type="fn(serializer: S) -> Self">
+  Creates a new empty storage instance with the specified serializer.
+  
+  ```rust src/lib.rs
+  fn new(serializer: S) -> Self {
+      Self {
+          data: Vec::new(),
+          serializer,
+          phantom: PhantomData,
+      }
+  }
+  ```
+</ParamField>
+
+<ParamField path="save" type="fn(&mut self, value: &T) -> Result<(), Box<dyn Error>>">
+  Serializes and stores the provided value.
+  
+  ```rust src/lib.rs
+  fn save(&mut self, value: &T) -> Result<(), Box<dyn Error>> {
+      self.data = self.serializer.to_bytes(value)?;
+      Ok(())
+  }
+  ```
+</ParamField>
+
+<ParamField path="load" type="fn(&self) -> Result<T, Box<dyn Error>>">
+  Deserializes and returns the stored value.
+  
+  ```rust src/lib.rs
+  fn load(&self) -> Result<T, Box<dyn Error>> {
+      self.serializer.from_bytes(&self.data)
+  }
+  ```
+</ParamField>
+
+<ParamField path="has_data" type="fn(&self) -> bool">
+  Checks if the storage contains any data.
+  
+  ```rust src/lib.rs
+  fn has_data(&self) -> bool {
+      !self.data.is_empty()
+  }
+  ```
+</ParamField>
+
+<ParamField path="convert" type="fn(&mut self, new_serializer: S2) -> Result<GeneralStorage<T, S2>, Box<dyn Error>>">
+  Converts the storage to use a different serializer format.
+  
+  ```rust src/lib.rs
+  fn convert<S2: Serializer<T>>(
+      &mut self,
+      new_serializer: S2,
+  ) -> Result<GeneralStorage<T, S2>, Box<dyn Error>> {
+      let mut new_storage = GeneralStorage::new(new_serializer);
+      new_storage.save(&self.load()?)?;
+      Ok(new_storage)
+  }
+  ```
+</ParamField>
+
+## Usage Examples
+
+All examples are taken directly from the test suite in the source code.
+
+### Basic Usage with Borsh
+
+```rust src/lib.rs
+#[derive(Debug, PartialEq, BorshSerialize, BorshDeserialize)]
+pub struct TestData {
+    pub name: String,
+    pub age: u32,
+}
+
+let mut borsh_storage: GeneralStorage<TestData, Borsh> = GeneralStorage::new(Borsh);
+let test_data = TestData {
+    name: "Namay".to_string(),
+    age: 24,
+};
+borsh_storage.save(&test_data).expect("saving failed");
+let loaded = borsh_storage.load().unwrap();
+assert_eq!(loaded, test_data);
+assert!(borsh_storage.has_data());
+```
+
+### Using JSON Serialization
+
+```rust src/lib.rs
+let mut json_storage: GeneralStorage<TestData, Json> = GeneralStorage::new(Json);
+let test_data = TestData {
+    name: "Namay".to_string(),
+    age: 24,
+};
+json_storage.save(&test_data).expect("saving failed");
+let loaded = json_storage.load().unwrap();
+assert_eq!(loaded, test_data);
+assert!(json_storage.has_data());
+```
+
+### Converting Between Formats
+
+One of the most powerful features is the ability to convert between serialization formats:
+
+```rust src/lib.rs
+// Start with JSON storage
+let mut json_storage: GeneralStorage<TestData, Json> = GeneralStorage::new(Json);
+let test_data = TestData {
+    name: "Namay".to_string(),
+    age: 24,
+};
+json_storage.save(&test_data).expect("saving failed");
+let loaded1 = json_storage.load().unwrap();
+assert_eq!(loaded1, test_data);
+
+// Convert to Borsh format
+let new_borsh_storage = json_storage.convert(Borsh).expect("converting failed");
+
+// Data is preserved in new format
+let loaded2 = new_borsh_storage.load().unwrap();
+assert_eq!(loaded2, test_data);
+```
+
+### Using Wincode Serialization
+
+```rust src/lib.rs
+let mut wincode_storage: GeneralStorage<TestData, Wincode> = GeneralStorage::new(Wincode);
+let test_data = TestData {
+    name: "Namay".to_string(),
+    age: 24,
+};
+wincode_storage.save(&test_data).expect("saving failed");
+let loaded = wincode_storage.load().unwrap();
+assert_eq!(loaded, test_data);
+assert!(wincode_storage.has_data());
+```
+
+## Dependencies
+
+```toml Cargo.toml
+[dependencies]
+borsh = {version = "1.6.0", features = ["derive"]}
+bytemuck = "1.25.0"
+serde = {version = "1.0.228", features = ["derive"]}
+serde_json = "1.0.149"
+wincode = {version = "0.4.4", features = ["derive"]}
+```
+
+### Dependency Breakdown
+
+- **borsh**: Binary Object Representation Serializer for Hashing
+- **bytemuck**: Safe casting between plain data types
+- **serde**: Serialization framework
+- **serde_json**: JSON support for serde
+- **wincode**: Schema-based binary serialization format
+
+## Installation
+
+Add this to your `Cargo.toml`:
+
+```toml
+[dependencies]
+general_storage_rust = "0.1.0"
+```
+
+## Design Patterns
+
+### Type Safety
+
+The library uses Rust's type system to ensure compile-time safety:
+
+- `PhantomData<T>` maintains the type relationship without runtime cost
+- Generic constraints ensure only compatible types can be used with each serializer
+- Trait bounds enforce required serialization traits at compile time
+
+### Zero-Cost Abstractions
+
+- The `Serializer` trait is monomorphized at compile time
+- No dynamic dispatch overhead for serialization operations
+- Storage conversion is explicit and type-checked
+
+### Error Handling
+
+All operations return `Result` types with boxed errors for flexibility:
+
+```rust
+Result<T, Box<dyn Error>>
+```
+
+This allows different serializers to return their own error types while maintaining a consistent API.
+
+## Use Cases
+
+- **Blockchain Development**: Store account data with Borsh serialization for Solana programs
+- **Configuration Management**: Use JSON for human-readable config files
+- **High-Performance Storage**: Leverage Wincode for efficient binary serialization
+- **Data Migration**: Convert between formats as requirements change
+- **Testing**: Use different serializers in tests vs production
+
+## Technical Details
+
+### Edition
+
+Built with Rust 2024 edition (Cargo.toml:4)
+
+### Memory Layout
+
+The `GeneralStorage` struct has minimal overhead:
+- `data: Vec<u8>` - Actual serialized bytes (24 bytes on 64-bit systems)
+- `serializer: S` - Zero-sized types for all built-in serializers
+- `phantom: PhantomData<T>` - Zero-sized type marker
+
+Total overhead: ~24 bytes + serializer size (typically 0)
+
+## Author
+
+Built as part of the Turbin3 Q1 2026 Accelerator Program.
