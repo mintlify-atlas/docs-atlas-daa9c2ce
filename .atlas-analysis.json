@@ -1,0 +1,73 @@
+{
+  "projectType": "general",
+  "projectName": "Turbin3 Q1 2026 Accelerator Portfolio",
+  "projectDescription": "A collection of Solana blockchain projects built during the Turbin3 Q1 2026 Accelerator program, featuring smart contracts and Rust utilities.",
+  "theme": "aspen",
+  "primaryColor": "#9945FF",
+  "lightColor": "#14F195",
+  "darkColor": "#9945FF",
+  "navigation": {
+    "groups": [
+      {
+        "group": "Overview",
+        "pages": [
+          "introduction",
+          "getting-started"
+        ]
+      },
+      {
+        "group": "Smart Contracts",
+        "pages": [
+          "projects/escrow-pinocchio",
+          "projects/pinocchio-fundraiser",
+          "projects/tuktuk-gpt-oracle"
+        ]
+      },
+      {
+        "group": "Rust Utilities",
+        "pages": [
+          "projects/general-storage-rust",
+          "projects/todo-queue-cli"
+        ]
+      },
+      {
+        "group": "Frameworks & Tools",
+        "pages": [
+          "guides/pinocchio-framework",
+          "guides/anchor-framework",
+          "guides/solana-development"
+        ]
+      },
+      {
+        "group": "Resources",
+        "pages": [
+          "resources/testing",
+          "resources/deployment",
+          "resources/best-practices"
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Escrow smart contract with SPL token support",
+    "Decentralized fundraising platform",
+    "GPT oracle integration for Solana",
+    "Generic storage library with multiple serialization formats",
+    "Production-ready Pinocchio framework implementations"
+  ],
+  "publicApiSurface": [
+    "Escrow::Make - Create escrow agreement",
+    "Escrow::Take - Execute escrow exchange",
+    "Escrow::Cancel - Cancel escrow agreement",
+    "Fundraiser::Initialize - Create fundraising campaign",
+    "Fundraiser::Contribute - Contribute to campaign",
+    "Fundraiser::Check - Verify campaign status",
+    "Fundraiser::Refund - Process refunds",
+    "TuktukGptOracle::Initialize - Setup GPT oracle",
+    "TuktukGptOracle::InteractAgent - Query GPT agent",
+    "TuktukGptOracle::Schedule - Schedule automated tasks",
+    "GeneralStorage<T, Borsh> - Borsh serialization storage",
+    "GeneralStorage<T, Json> - JSON serialization storage",
+    "GeneralStorage<T, Wincode> - Wincode serialization storage"
+  ]
+}
